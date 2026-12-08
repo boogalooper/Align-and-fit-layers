@@ -9,7 +9,6 @@ import re
 import uuid
 import struct
 import zlib
-import tempfile
 import numpy as np
 from PIL import Image
 from concurrent.futures import ThreadPoolExecutor
@@ -370,11 +369,13 @@ API_HOST = "127.0.0.1"
 API_PORT_SEND = 6321       # Python -> JSX
 API_PORT_LISTEN = 6320     # JSX -> Python
 TIMEOUT = 15 * 60
-SERVER_VERSION = "0.6.5"
+SERVER_VERSION = "0.6.6"
 
 # Models are installed with the private runtime, outside the Photoshop folder.
-# sys.prefix points to the active venv when the server is started by launcher.vbs.
-MODEL_DIR = os.path.join(sys.prefix, "models")
+# The installed module, models and previews share the same runtime root.
+RUNTIME_ROOT = os.path.dirname(os.path.realpath(__file__))
+MODEL_DIR = os.path.join(RUNTIME_ROOT, "models")
+TEMP_DIR = os.path.join(RUNTIME_ROOT, "tmp")
 HUMAN_MODEL = os.path.join(MODEL_DIR, "human.onnx")
 FACE_MODEL = os.path.join(MODEL_DIR, "face.onnx")
 
@@ -1443,7 +1444,7 @@ def match_items(payload):
 
 def valid_preview_path(path):
     return (isinstance(path,str) and
-            os.path.normcase(os.path.realpath(os.path.dirname(path)))==os.path.normcase(os.path.realpath(tempfile.gettempdir())) and
+            os.path.normcase(os.path.realpath(os.path.dirname(path)))==os.path.normcase(os.path.realpath(TEMP_DIR)) and
             re.fullmatch(r'align_fit_\d+_\d+_\d+_\d+\.(?:jpg|psb)',os.path.basename(path),re.IGNORECASE))
 
 

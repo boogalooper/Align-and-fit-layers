@@ -2,16 +2,19 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=12"
+set "INSTALLER_VERSION=13"
+set "SCRIPT_VERSION=0.7.15"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AlignFitRuntime"
-set "UV_DIR=%RUNTIME%\uv"
-set "UV_STAGE=%RUNTIME%\uv.new"
-set "UV=%UV_DIR%\uv.exe"
-set "PYTHON_DIR=%RUNTIME%\python"
 set "VENV=%RUNTIME%\venv"
-set "CACHE=%RUNTIME%\cache"
+set "UV_DIR=%VENV%\uv"
+set "UV_STAGE=%VENV%\uv.new"
+set "UV=%UV_DIR%\uv.exe"
+set "PYTHON_DIR=%VENV%\python"
+set "CACHE=%VENV%\cache"
 set "PY=%VENV%\Scripts\python.exe"
 set "MODELS=%VENV%\models"
+set "PAYLOAD=%~dp0runtime-files"
+if not exist "%PAYLOAD%\align-fit-api.pyw" set "PAYLOAD=%~dp0"
 set "HUMAN_OUT=%MODELS%\human.onnx"
 set "FACE_OUT=%MODELS%\face.onnx"
 set "LANDMARK_OUT=%MODELS%\face_landmarker.task"
@@ -36,13 +39,13 @@ set "FACE_URL=https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/fa
 set "FACE_URL2=https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 
 set "LANDMARK_URL=https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-set "DOWNLOAD_DIR=%TEMP%\AlignFitRuntimeDownloads"
+set "DOWNLOAD_DIR=%VENV%\tmp\install"
 set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
 set "HUMAN_TMP=%DOWNLOAD_DIR%\human.onnx.download"
 set "FACE_TMP=%DOWNLOAD_DIR%\face.onnx.download"
 set "LANDMARK_TMP=%DOWNLOAD_DIR%\face_landmarker.task.download"
-set "LAUNCHER_TMP=%RUNTIME%\launcher.vbs.new"
-set "VERSION_TMP=%RUNTIME%\runtime_version.txt.new"
+set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
+set "VERSION_TMP=%VENV%\runtime_version.txt.new"
 
 set "CURL=%SystemRoot%\System32\curl.exe"
 if not exist "%CURL%" set "CURL=curl.exe"
@@ -59,8 +62,9 @@ set "UV_PYTHON_INSTALL_BIN=0"
 
 echo ==============================================
 echo Align and fit layers - private Python runtime
+echo Script: %SCRIPT_VERSION%
 echo Installer revision: %INSTALLER_VERSION%
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo CPython: %PY_VERSION% x64 via uv
 echo NumPy: %NUMPY_VERSION%
 echo OpenCV contrib: %OPENCV_VERSION%
@@ -69,7 +73,7 @@ echo ==============================================
 echo.
 
 call :preflight
-if errorlevel 1 goto :failed
+if errorlevel 1 goto :blocked
 
 echo Connection mode for Python packages:
 echo   [1] Normal secure mode ^(recommended^)
@@ -77,26 +81,27 @@ echo   [2] Kaspersky compatibility for official PyPI hosts
 echo   [3] Cancel
 echo.
 choice /C 123 /N /M "Choose 1, 2 or 3: "
-if errorlevel 3 goto :failed
+if errorlevel 3 goto :blocked
 if errorlevel 2 set "PIP_INSECURE=1"
 
 echo.
 echo Preparing runtime folders...
-if not exist "%RUNTIME%" mkdir "%RUNTIME%" >nul 2>&1
+call :check_server_not_running
+if errorlevel 1 goto :blocked
+if not exist "%VENV%" mkdir "%VENV%" >nul 2>&1
 if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%" >nul 2>&1
 if not exist "%DOWNLOAD_DIR%" mkdir "%DOWNLOAD_DIR%" >nul 2>&1
-if not exist "%RUNTIME%" (
-    echo [ERROR] Cannot create runtime folder: "%RUNTIME%".
+if not exist "%DOWNLOAD_DIR%" (
+    echo [ERROR] Cannot create runtime folder: "%DOWNLOAD_DIR%".
     goto :failed
 )
+if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
+if exist "%VENV%\runtime_version.txt" goto :failed
 
 call :ensure_uv
 if errorlevel 1 goto :failed
 
 call :ensure_python
-if errorlevel 1 goto :failed
-
-call :check_server_not_running
 if errorlevel 1 goto :failed
 
 call :ensure_packages
@@ -105,14 +110,17 @@ if errorlevel 1 goto :failed
 call :ensure_models
 if errorlevel 1 goto :failed
 
+"%PY%" "%PAYLOAD%\install_runtime_files.py" "%PAYLOAD%" "%VENV%" "%~f0"
+if errorlevel 1 goto :failed
+
 call :create_launcher
 if errorlevel 1 goto :failed
 
 call :self_test
 if errorlevel 1 goto :failed
 
-> "%VERSION_TMP%" echo %INSTALLER_VERSION%
-move /y "%VERSION_TMP%" "%RUNTIME%\runtime_version.txt" >nul 2>&1
+> "%VERSION_TMP%" echo %SCRIPT_VERSION%
+move /y "%VERSION_TMP%" "%VENV%\runtime_version.txt" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Cannot write runtime_version.txt.
     goto :failed
@@ -124,17 +132,16 @@ echo.
 echo ==============================================
 echo Installation complete.
 echo ==============================================
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo.
 echo Photoshop folder should contain only:
 echo   Align and fit layers.jsx
-echo   lib\align-fit-api.pyw
 echo.
-echo Models are stored in:
-echo   %MODELS%
+echo All Python files and models are stored in:
+echo   %VENV%
 echo.
-echo Copy "Photoshop files\Align and fit layers.jsx" and the "lib" folder
-echo into the Photoshop Scripts folder if you have not done so yet.
+echo Copy only "Photoshop-files\Align and fit layers.jsx" into the
+echo Photoshop Presets\Scripts folder, then restart Photoshop.
 echo.
 pause
 exit /b 0
@@ -161,6 +168,14 @@ if errorlevel 1 (
 "%TAR%" --version >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] tar.exe was not found. Modern Windows 10/11 includes it.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\align-fit-api.pyw" (
+    echo [ERROR] Missing runtime-files\align-fit-api.pyw. Extract the complete archive.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\install_runtime_files.py" (
+    echo [ERROR] Missing runtime-files\install_runtime_files.py.
     exit /b 1
 )
 exit /b 0
@@ -219,46 +234,37 @@ if not exist "%UV%" (
 exit /b 0
 
 :ensure_python
-set "RECREATE_VENV=0"
-if exist "%PY%" (
-    "%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
-    if errorlevel 1 set "RECREATE_VENV=1"
-)
-if "%RECREATE_VENV%"=="1" (
-    call :check_server_not_running
-    if errorlevel 1 exit /b 1
-    echo.
-    echo Existing venv is incompatible. Recreating it...
-    rmdir /s /q "%VENV%" >nul 2>&1
-    if exist "%VENV%" (
-        echo [ERROR] Cannot replace the existing venv. Close Photoshop and any AlignFit Python process, then run the installer again.
-        exit /b 1
+if exist "%PY%" if exist "%VENV%\Scripts\pythonw.exe" (
+    "%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%PYTHON_DIR%"
+    if not errorlevel 1 (
+        echo Existing private Python and venv OK.
+        exit /b 0
     )
 )
-
-if not exist "%PY%" (
-    echo.
-    echo Installing private CPython %PY_VERSION%...
-    "%UV%" python install %PY_VERSION% --managed-python --no-bin
-    if errorlevel 1 (
-        echo [ERROR] uv could not install CPython %PY_VERSION%.
-        exit /b 1
-    )
-
-    echo.
-    echo Creating isolated virtual environment...
-    "%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python
-    if errorlevel 1 (
-        echo [ERROR] Failed to create the private virtual environment.
-        exit /b 1
-    )
+echo.
+echo Ensuring private CPython %PY_VERSION% inside venv...
+"%UV%" python install %PY_VERSION% --managed-python --no-bin
+if errorlevel 1 (
+    echo [ERROR] uv could not install CPython %PY_VERSION%.
+    exit /b 1
 )
 
+rem Preserve presets, settings, code, models and packages on repeated installs.
+rem The managed base Python is also inside venv; never clear this directory.
+"%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python --allow-existing
+if errorlevel 1 (
+    echo [ERROR] Failed to create or refresh the private virtual environment.
+    exit /b 1
+)
+if not exist "%VENV%\Scripts\pythonw.exe" (
+    echo [ERROR] Private pythonw.exe was not created.
+    exit /b 1
+)
 if not exist "%PY%" (
     echo [ERROR] Private Python was not created: "%PY%".
     exit /b 1
 )
-"%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
+"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%PYTHON_DIR%"
 if errorlevel 1 (
     echo [ERROR] Private Python validation failed.
     exit /b 1
@@ -266,18 +272,24 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-"%PY%" -c "import socket; s=socket.socket(); s.settimeout(0.25); r=s.connect_ex(('127.0.0.1',6320)); s.close(); raise SystemExit(0 if r==0 else 1)" >nul 2>&1
-if not errorlevel 1 (
-    echo.
-    echo [ERROR] TCP port 6320 is currently in use.
-    echo The AlignFit Python server may still be running.
-    echo Close Photoshop or wait for the server's 15-minute idle timeout, then run this installer again.
-    exit /b 1
-)
+if not exist "%PY%" goto :check_ports_fallback
+"%PY%" -c "import socket; import sys; sockets=[socket.socket() for _ in range(2)]; [s.settimeout(0.3) for s in sockets]; used=any(s.connect_ex(('127.0.0.1',p))==0 for s,p in zip(sockets,(6320,6321))); [s.close() for s in sockets]; sys.exit(10 if used else 0)" >nul 2>&1
+if errorlevel 10 goto :ports_blocked
+if not errorlevel 1 exit /b 0
+:check_ports_fallback
+rem Never terminate an unrelated service or an active analysis. Check both ports
+rem before changing the environment, even on a clean installation.
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; try { $listeners=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners(); if ($listeners | Where-Object { $_.Port -in 6320,6321 }) { exit 1 }; exit 0 } catch { exit 2 }"
+if errorlevel 1 goto :ports_blocked
 exit /b 0
+:ports_blocked
+echo [ERROR] Cannot confirm that TCP ports 6320 and 6321 are free.
+echo Finish the running operation and wait for the 15-minute server idle timeout.
+echo No runtime files were updated.
+exit /b 1
 
 :ensure_packages
-"%PY%" -c "import importlib.metadata as m,sys; ok=(m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%'); import numpy,cv2,mediapipe; ok=ok and not any(d.metadata['Name'].lower() in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless') for d in m.distributions()); ok=ok and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn'); raise SystemExit(0 if ok else 1)" >nul 2>&1
+"%PY%" -c "import importlib.metadata as m,sys; ok=(m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%'); import numpy,cv2,mediapipe,PIL; ok=ok and not any(d.metadata['Name'].lower() in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless') for d in m.distributions()); ok=ok and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn'); raise SystemExit(0 if ok else 1)" >nul 2>&1
 if not errorlevel 1 (
     echo Existing Python packages OK.
     "%UV%" pip check --python "%PY%"
@@ -398,17 +410,17 @@ echo.
 echo Creating runtime launcher...
 del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 > "%LAUNCHER_TMP%" echo Option Explicit
->>"%LAUNCHER_TMP%" echo On Error Resume Next
->>"%LAUNCHER_TMP%" echo.
 >>"%LAUNCHER_TMP%" echo Dim sh, fso, root, py, server, cmd
 >>"%LAUNCHER_TMP%" echo Set sh = CreateObject("WScript.Shell")
 >>"%LAUNCHER_TMP%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->>"%LAUNCHER_TMP%" echo root = sh.ExpandEnvironmentStrings("%%LOCALAPPDATA%%") ^& "\JazzyScripts\AlignFitRuntime"
->>"%LAUNCHER_TMP%" echo py = root ^& "\venv\Scripts\pythonw.exe"
->>"%LAUNCHER_TMP%" echo server = sh.Environment("PROCESS")("ALIGN_FIT_SERVER")
->>"%LAUNCHER_TMP%" echo If Len(server) = 0 Then WScript.Quit 2
+>>"%LAUNCHER_TMP%" echo root = fso.GetParentFolderName(WScript.ScriptFullName)
+>>"%LAUNCHER_TMP%" echo py = root ^& "\Scripts\pythonw.exe"
+>>"%LAUNCHER_TMP%" echo server = root ^& "\align-fit-api.pyw"
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists(py) Then WScript.Quit 3
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists(server) Then WScript.Quit 4
+>>"%LAUNCHER_TMP%" echo sh.CurrentDirectory = root
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONUTF8") = "1"
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONIOENCODING") = "utf-8"
 >>"%LAUNCHER_TMP%" echo cmd = Chr(34) ^& py ^& Chr(34) ^& " " ^& Chr(34) ^& server ^& Chr(34)
 >>"%LAUNCHER_TMP%" echo sh.Run cmd, 0, False
 >>"%LAUNCHER_TMP%" echo WScript.Quit 0
@@ -416,7 +428,7 @@ if not exist "%LAUNCHER_TMP%" (
     echo [ERROR] Temporary launcher was not created.
     exit /b 1
 )
-move /y "%LAUNCHER_TMP%" "%RUNTIME%\launcher.vbs" >nul 2>&1
+move /y "%LAUNCHER_TMP%" "%VENV%\launcher.vbs" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] launcher.vbs could not be activated.
     exit /b 1
@@ -426,6 +438,11 @@ exit /b 0
 :self_test
 echo.
 echo Running runtime/model self-test...
+"%PY%" -c "import runpy,sys,os; from pathlib import Path; p=Path(sys.prefix); m=runpy.run_path(str(p / 'align-fit-api.pyw')); assert Path(m['MODEL_DIR']) == p / 'models'; assert Path(m['TEMP_DIR']) == p / 'tmp'; assert m['valid_preview_path'](str(p / 'tmp' / 'align_fit_1_2_3_4.jpg')); assert not m['valid_preview_path'](str(p / 'align_fit_1_2_3_4.jpg')); assert (p / 'Scripts' / 'pythonw.exe').is_file(); assert (p / 'launcher.vbs').is_file()"
+if errorlevel 1 (
+    echo [ERROR] Installed Python module self-test failed.
+    exit /b 1
+)
 "%PY%" -c "import os,sys,struct,importlib.metadata as m,cv2,numpy as np; assert sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8; assert m.version('numpy')=='%NUMPY_VERSION%'; assert m.version('opencv-contrib-python')=='%OPENCV_VERSION%'; model=os.path.join(sys.prefix,'models'); h=os.path.join(model,'human.onnx'); f=os.path.join(model,'face.onnx'); assert os.path.isfile(h) and os.path.isfile(f); net=cv2.dnn.readNet(h); det=cv2.FaceDetectorYN.create(f,'',(320,320),0.6,0.3,5000); assert net is not None and det is not None; import mediapipe as mp; from mediapipe.tasks.python import BaseOptions,vision; lm=vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(base_options=BaseOptions(model_asset_path=os.path.join(model,'face_landmarker.task')),num_faces=1)); lm.close(); assert m.version('mediapipe')=='%MEDIAPIPE_VERSION%'; print('OK | Python',sys.version.split()[0],'| OpenCV',cv2.__version__,'| NumPy',np.__version__,'| Models',model)"
 if errorlevel 1 (
     echo [ERROR] Runtime/model self-test failed.
@@ -495,18 +512,19 @@ if exist "%FACE_TMP%" del /f /q "%FACE_TMP%" >nul 2>&1
 if exist "%LANDMARK_TMP%" del /f /q "%LANDMARK_TMP%" >nul 2>&1
 if exist "%LAUNCHER_TMP%" del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 if exist "%VERSION_TMP%" del /f /q "%VERSION_TMP%" >nul 2>&1
+if exist "%DOWNLOAD_DIR%" rmdir "%DOWNLOAD_DIR%" >nul 2>&1
 exit /b 0
 
 :failed
 call :cleanup
+:blocked
 echo.
 echo ==============================================
 echo Installation failed or was cancelled.
 echo ==============================================
 echo Existing verified models and runtime files were not deliberately removed.
-echo If the message mentions port 6320, close Photoshop or wait for AlignFit's
-
-echo Python server to exit and run the installer again.
+echo If the message mentions TCP ports, wait for the AlignFit Python server
+echo to exit and run the installer again.
 echo.
 pause
 exit /b 1

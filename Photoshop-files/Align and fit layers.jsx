@@ -19,15 +19,15 @@
 
 // true: JPEG via opened prepared Smart Object; false/absent: direct PSB.
 const USE_LEGACY_JPEG = false;
-var SCRIPT_VERSION = '0.7.14',
+var SCRIPT_VERSION = '0.7.15',
     SCRIPT_NAME = 'Align and fit layers',
     UUID = '5a2946a7-c3d1-430b-8527-c854f5bb7241',
     API_HOST = '127.0.0.1',
     API_PORT_SEND = 6320,
     API_PORT_LISTEN = 6321,
-    API_FILES = ['lib/align-fit-api.pyw', 'align-fit-api.pyw'],
+    API_FILE = 'align-fit-api.pyw',
     RUNTIME_NAME = 'AlignFitRuntime',
-    EXPECTED_SERVER_VERSION = '0.6.5',
+    EXPECTED_SERVER_VERSION = '0.6.6',
     PREVIEW_MAX = 1280,
     FINAL_BLEED_PX = 2,
     INIT_DELAY = 15000,
@@ -45,7 +45,7 @@ var SCRIPT_VERSION = '0.7.14',
     cfg = new Config(),
     capabilities = getCapabilities(),
     runtimeInfo = getRuntimeInfo(),
-    apiFile = findApiFile((new File($.fileName)).path),
+    apiFile = runtimeInfo ? runtimeInfo.apiFile : null,
     afApi = null,
     runCtx = null,
     inAction = true,
@@ -1228,6 +1228,7 @@ function pythonFilesAvailable(api, runtime) {
         return !!(api && api.exists && runtime &&
             runtime.pythonw && runtime.pythonw.exists &&
             runtime.launcher && runtime.launcher.exists &&
+            runtime.marker && runtime.marker.exists && runtime.temp && runtime.temp.exists &&
             runtime.humanModel && runtime.humanModel.exists && runtime.humanModel.length >= 5000000 &&
             runtime.faceModel && runtime.faceModel.exists && runtime.faceModel.length >= 200000);
     } catch (e) {
@@ -1696,7 +1697,7 @@ function exportLayerPreview(sourceDoc,id,index,tempFiles) {
                 (cy+(q[1]-cy)/scale-Number(original.top))/oh];
         for(var j=0;j<4;j++) if(!isFiniteNumber(mapping[j])) throw new Error('Invalid preview coordinate mapping');
         if(mapping[0]<=0 || mapping[1]<=0) throw new Error('Invalid preview scale');
-        var file=new File(Folder.temp.fsName+'/align_fit_'+(new Date()).getTime()+'_'+id+'_'+index+'_'+Math.floor(Math.random()*1000000)+(legacyJPEG?'.jpg':'.psb'));
+        var file=new File(runtimeInfo.temp.fsName+'/align_fit_'+(new Date()).getTime()+'_'+id+'_'+index+'_'+Math.floor(Math.random()*1000000)+(legacyJPEG?'.jpg':'.psb'));
         tempFiles.push(file);
         if(legacyJPEG) {
             stage='open prepared Smart Object';
@@ -1762,7 +1763,8 @@ function cleanupTempFiles(files) {
 
 function cleanupStaleTempFiles() {
     try {
-        var files = Folder.temp.getFiles('align_fit_*.jpg').concat(Folder.temp.getFiles('align_fit_*.psb')),
+        if (!runtimeInfo || !runtimeInfo.temp.exists) return;
+        var files = runtimeInfo.temp.getFiles('align_fit_*.jpg').concat(runtimeInfo.temp.getFiles('align_fit_*.psb')),
             cutoff = (new Date()).getTime() - 60 * 60 * 1000;
         for (var i = 0; i < files.length; i++) {
             try {
@@ -2576,25 +2578,18 @@ function isFiniteNumber(v) {
     return typeof v == 'number' && !isNaN(v) && isFinite(v);
 }
 
-function findApiFile(scriptPath) {
-    for (var i = 0; i < API_FILES.length; i++) {
-        var apiFile = new File(scriptPath + '/' + API_FILES[i]);
-        if (apiFile.exists) return apiFile;
-    }
-    return null;
-}
-
 function getRuntimeInfo() {
     var local = $.getenv('LOCALAPPDATA');
-    if (!local) {
-        try { local = Folder.userData.parent.fsName + '/Local'; } catch (e) { local = ''; }
-    }
-    var root = new Folder(local + '/JazzyScripts/' + RUNTIME_NAME);
+    if (!local) return null;
+    var root = new Folder(local + '/JazzyScripts/' + RUNTIME_NAME + '/venv');
     return {
-        pythonw: new File(root.fsName + '/venv/Scripts/pythonw.exe'),
+        apiFile: new File(root.fsName + '/' + API_FILE),
+        pythonw: new File(root.fsName + '/Scripts/pythonw.exe'),
         launcher: new File(root.fsName + '/launcher.vbs'),
-        humanModel: new File(root.fsName + '/venv/models/human.onnx'),
-        faceModel: new File(root.fsName + '/venv/models/face.onnx')
+        marker: new File(root.fsName + '/runtime_version.txt'),
+        temp: new Folder(root.fsName + '/tmp'),
+        humanModel: new File(root.fsName + '/models/human.onnx'),
+        faceModel: new File(root.fsName + '/models/face.onnx')
     };
 }
 
@@ -2617,14 +2612,13 @@ function analysisApi(apiHost, portSend, portListen, apiFile, runtime) {
             result = null;
         }
 
-        if (!apiFile || !apiFile.exists) throw new Error('Python module not found: ' + API_FILES.join(', '));
+        if (!apiFile || !apiFile.exists) throw new Error('Python module not found: ' + API_FILE + '. Run install_runtime.bat.');
         if (!runtime || !runtime.pythonw.exists || !runtime.launcher.exists) {
             throw new Error('AlignFit runtime not found. Run install_runtime.bat once.');
         }
 
         try {
-            $.setenv('ALIGN_FIT_SERVER', apiFile.fsName);
-            runtime.launcher.execute();
+            if (!runtime.launcher.execute()) throw new Error('launcher.vbs could not be executed');
         } catch (e) {
             throw new Error('Cannot start AlignFit runtime: ' + e.message);
         }
