@@ -40,8 +40,9 @@ jobs:
           import zipfile
 
           root = Path.cwd()
-          jsx = root / 'Photoshop files/Align and fit layers.jsx'
-          api = root / 'Photoshop files/lib/align-fit-api.pyw'
+          jsx = root / 'Photoshop-files/Align and fit layers.jsx'
+          api = root / 'runtime-files/align-fit-api.pyw'
+          runtime_installer = root / 'runtime-files/install_runtime_files.py'
           source = jsx.read_text(encoding='utf-8-sig')
           api_source = api.read_text(encoding='utf-8-sig')
 
@@ -79,7 +80,13 @@ jobs:
               input=js, text=True, check=True,
           )
 
-          files = [jsx, api, root / 'install_runtime.bat', root / 'README.md']
+          files = [
+              jsx,
+              api,
+              runtime_installer,
+              root / 'install_runtime.bat',
+              root / 'README.md',
+          ]
           assets = root / 'assets'
           files.extend(sorted(p for p in assets.iterdir() if p.is_file()))
           for path in files:
