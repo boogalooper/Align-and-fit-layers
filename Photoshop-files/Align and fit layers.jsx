@@ -19,7 +19,7 @@
 
 // true: JPEG via opened prepared Smart Object; false/absent: direct PSB.
 const USE_LEGACY_JPEG = false;
-var SCRIPT_VERSION = '0.7.15',
+var SCRIPT_VERSION = '0.7.16',
     SCRIPT_NAME = 'Align and fit layers',
     UUID = '5a2946a7-c3d1-430b-8527-c854f5bb7241',
     API_HOST = '127.0.0.1',
@@ -27,7 +27,7 @@ var SCRIPT_VERSION = '0.7.15',
     API_PORT_LISTEN = 6321,
     API_FILE = 'align-fit-api.pyw',
     RUNTIME_NAME = 'AlignFitRuntime',
-    EXPECTED_SERVER_VERSION = '0.6.6',
+    EXPECTED_SERVER_VERSION = '0.6.7',
     PREVIEW_MAX = 1280,
     FINAL_BLEED_PX = 2,
     INIT_DELAY = 15000,
@@ -365,6 +365,10 @@ function prepareAnalysisCache() {
             key = session + '|' + documentId + '|' + id + '|' +
                 (meta.smartObject ? 'S' : 'R') + '|' + name.length + ':' + name + '|' + PREVIEW_MAX + '|' +
                 (typeof USE_LEGACY_JPEG!='undefined' && USE_LEGACY_JPEG===true?'jpg':'psb');
+        meta.levelKey = UUID + '.level.' + documentId + '.' + id;
+        meta.safeArea = readSafeArea(meta.levelKey, meta.bounds);
+        key += cfg.levelScene ? '|tilt' : '|flat';
+        if (meta.safeArea) key += '|done|' + meta.safeArea.join(',');
         ctx.analysisCacheKeys[String(id)] = key;
         items.push({ id: id, cache_key: key });
     }
@@ -400,7 +404,7 @@ function preparePythonStage() {
     ctx.previewLayerCount=doc.getProperty('numberOfLayers');
     ctx.previewError=null;
     try {
-        ctx.analysisBatch=afApi.sendPayload('batch_begin',{portraits:!!cfg.portraits},MATCH_DELAY);
+        ctx.analysisBatch=afApi.sendPayload('batch_begin',{portraits:!!cfg.portraits,level:!!cfg.levelScene},MATCH_DELAY);
         app.displayDialogs=DialogModes.NO;
         try {ctx.sourceDoc.suspendHistory('Prepare Align and Fit previews','preparePythonPreviewsLoop();');}
         catch(e) {ctx.previewError=e;}
@@ -457,6 +461,7 @@ function preparePythonPreviewChunk(i) {
     runCtx.previewTouched=true;
     protectTemporarySmartObjectName(id,meta.name);
     var preview=exportLayerPreview(runCtx.sourceDoc,id,i,runCtx.tempFiles);
+    preview.leveled=!!meta.safeArea;
     preview.cache_key=runCtx.analysisCacheKeys[String(id)] || null;
     afApi.sendPayload('batch_add',{batch_id:runCtx.analysisBatch,index:runCtx.items.length,item:preview},MATCH_DELAY);
     runCtx.items.push(preview);
@@ -749,6 +754,17 @@ function subjectFromLocalAnalysis(id, analysis, fromPython, layerBounds) {
         if (!(subject.width > 1) || !(subject.height > 1)) return null;
         subject.center = { y: subject.top + subject.height / 2, x: subject.left + subject.width / 2 };
         subject.ratio = subject.width / subject.height;
+        if (fromPython) {
+            var turn = cfg.levelScene ? Number(analysis.rotation || 0) : 0,
+                safe = runCtx.layerMeta[String(id)].safeArea;
+            if (turn || safe) {
+                subject.rotation = turn;
+                var sourceHeight = Number(layerBounds.height);
+                layerBounds = safeLayerBounds(layerBounds, turn, safe);
+                if (subject.bottomGapRatio != undefined)
+                    subject.bottomGapRatio = Math.max(0, .5 + (subject.bottomGapRatio-.5)*sourceHeight/layerBounds.height);
+            }
+        }
         return finishSubjectGeometry(subject, layerBounds);
     } catch (e) {
         return null;
@@ -1298,6 +1314,7 @@ function dialog(actionMode) {
         pnEngine = dlg.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:8,margins:10}"),
         dlEngine = pnEngine.add('dropdownlist'),
         chFaceCount = pnEngine.add('checkbox'),
+        chLevel = pnEngine.add('checkbox'),
         stDesc = pnEngine.add("statictext{properties:{multiline:true},preferredSize:[390,72]}"),
         pnMargins = dlg.add("panel{orientation:'column',alignChildren:['fill','top'],spacing:6,margins:[10,18,10,10]}"),
         marginColumns = pnMargins.add("group{orientation:'row',alignChildren:['fill','top'],spacing:18}"),
@@ -1337,6 +1354,10 @@ function dialog(actionMode) {
 
     dlg.text = L(str.title) + ' ' + SCRIPT_VERSION;
     pnEngine.text = L(str.enginePanel);
+    chLevel.text = L({ru:'Компенсировать наклон кадра', en:'Straighten camera roll'});
+    chLevel.helpTip = L({ru:'GeoCalib оценивает наклон по фону. От 0,75° до 20°. Для углов свыше 8° требуется более точная оценка. Края фотографии могут быть обрезаны.', en:'GeoCalib uses the background to correct 0.75° to 20° of roll. Above 8° stronger agreement is required. Edges may be cropped.'});
+    chLevel.value = !!cfg.levelScene;
+    chLevel.onClick = function () { cfg.levelScene = !!this.value; };
     chFaceCount.text = L(str.useFaceCount);
     chFaceCount.value = !!cfg.useFaceCount;
     pnPortrait.text = L(str.portraitPanel);
@@ -1389,6 +1410,7 @@ function dialog(actionMode) {
     function updateEngineUI() {
         var key = dlEngine.selection ? dlEngine.selection.engineKey : cfg.engine,
             pythonMode = key == 'python';
+        chLevel.enabled = chLevel.visible = pythonMode;
         chFaceCount.visible = pythonMode;
         chFaceCount.enabled = pythonMode;
         stDesc.text = engineDescription(key);
@@ -1509,9 +1531,10 @@ function formatPercent(v) {
 
 function Config() {
     var settingsObj = this,
-        keys = ['engine', 'useFaceCount', 'portraits', 'portraitSize', 'portraitTop', 'vTop', 'vBottom', 'vSide', 'hTop', 'hBottom', 'hSide'];
+        keys = ['engine', 'useFaceCount', 'levelScene', 'portraits', 'portraitSize', 'portraitTop', 'vTop', 'vBottom', 'vSide', 'hTop', 'hBottom', 'hSide'];
     this.engine = '';
     this.useFaceCount = true;
+    this.levelScene = false;
     this.portraits = false;
     this.portraitSize = 22;
     this.portraitTop = 5;
@@ -2225,8 +2248,55 @@ function placementCompositionCost(solution, frame) {
         dy * (1 - openWeight) * 3 + topLoss * 4 + bottomLoss * 4;
 }
 
+// A centered rectangle inside the rotated source keeps the existing object
+// and portrait solvers in one coordinate system. Its inverse-rotated corners
+// must fit within both axes of the source.
+function safeLayerBounds(b, angle, safe) {
+    var w = Number(b.width), h = Number(b.height),
+        cx = Number(b.left)+w/2, cy = Number(b.top)+h/2;
+    if (safe) {
+        w *= safe[0]; h *= safe[1];
+    } else {
+        var a = Math.abs(angle)*Math.PI/180, c = Math.cos(a), s = Math.sin(a),
+            factor = Math.min(w/(w*c+h*s), h/(h*c+w*s));
+        w *= factor; h *= factor;
+    }
+    return {left:cx-w/2, top:cy-h/2, right:cx+w/2, bottom:cy+h/2,
+        width:w, height:h, center:{x:cx,y:cy}};
+}
+
+// Session-only metadata prevents reapplying a cached angle to the same layer.
+// An undo to the original aspect ratio restores the original cache key.
+function readSafeArea(key,b) {
+    try {
+        var d=app.getCustomOptions(key), ratio=d.getDouble(stringIDToTypeID('ratio'));
+        if (Math.abs(b.width-ratio*b.height) <= 2*(1+ratio))
+            return [d.getDouble(stringIDToTypeID('width')),d.getDouble(stringIDToTypeID('height'))];
+    } catch(e) { if(e.number==8007) throw e; }
+    return null;
+}
+
+function applyLevelPlacement(subject, solution) {
+    var b=subject.layer, scale=Number(solution.scale),
+        cx=b.left+b.width/2, cy=b.top+b.height/2,
+        x=Number(solution.tx)+scale*b.width/2, y=Number(solution.ty)+scale*b.height/2;
+    lr.transform(x-cx,y-cy,scale*100,cx,cy,subject.rotation);
+    var actual=doc.descToObject(lr.getProperty('boundsNoEffects',false,subject.id)),
+        d=new ActionDescriptor();
+    d.putDouble(stringIDToTypeID('ratio'),actual.width/actual.height);
+    d.putDouble(stringIDToTypeID('width'),Math.min(1,b.width*scale/actual.width));
+    d.putDouble(stringIDToTypeID('height'),Math.min(1,b.height*scale/actual.height));
+    app.putCustomOptions(runCtx.layerMeta[String(subject.id)].levelKey,d,false);
+}
+
 function alignLayer(subject, frame) {
     var portrait = runCtx.portraitSolutions ? runCtx.portraitSolutions[String(subject.id)] : null;
+    if (subject.rotation) {
+        var upright = portrait || getObjectPlacementSolution(subject,frame);
+        if (!upright) throw new Error('Invalid rotated placement');
+        applyLevelPlacement(subject,upright);
+        return;
+    }
     if (portrait) {
         var anchor = subject.portrait.eye, layer = subject.layer,
             targetX = Number(portrait.tx) + Number(portrait.scale) * (anchor[0] - Number(layer.left)),
@@ -2390,7 +2460,7 @@ function AM(target, order) {
         (d = new ActionDescriptor()).putReference(s2t('null'), r);
         executeAction(s2t('groupEvent'), d, DialogModes.NO);
     }
-    this.transform = function (dX, dY, scale, x, y) {
+    this.transform = function (dX, dY, scale, x, y, angle) {
         (r = new ActionReference()).putEnumerated(s2t('layer'), s2t('ordinal'), s2t('targetEnum'));
         (d = new ActionDescriptor()).putReference(s2t('null'), r);
         d.putEnumerated(s2t('freeTransformCenterState'), s2t('quadCenterState'), s2t('QCSIndependent'));
@@ -2400,6 +2470,7 @@ function AM(target, order) {
         (d2 = new ActionDescriptor()).putUnitDouble(s2t('horizontal'), s2t('pixelsUnit'), dX);
         d2.putUnitDouble(s2t('vertical'), s2t('pixelsUnit'), dY);
         d.putObject(s2t('offset'), s2t('offset'), d2);
+        if (angle) d.putUnitDouble(s2t('angle'), s2t('angleUnit'), angle);
         d.putUnitDouble(s2t('width'), s2t('percentUnit'), scale);
         d.putUnitDouble(s2t('height'), s2t('percentUnit'), scale);
         d.putEnumerated(s2t('interfaceIconFrameDimmed'), s2t('interpolationType'), s2t('bicubic'));

@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=13"
-set "SCRIPT_VERSION=0.7.15"
+set "INSTALLER_VERSION=14"
+set "SCRIPT_VERSION=0.7.16"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AlignFitRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"
@@ -44,6 +44,10 @@ set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
 set "HUMAN_TMP=%DOWNLOAD_DIR%\human.onnx.download"
 set "FACE_TMP=%DOWNLOAD_DIR%\face.onnx.download"
 set "LANDMARK_TMP=%DOWNLOAD_DIR%\face_landmarker.task.download"
+set "TILT_URL=https://github.com/boogalooper/Crop-AI-Bridge/releases/download/geocalib-onnx-v1/geocalib-up.onnx"
+set "TILT_SHA256=1a1134acf3d20cf768a9a8d233c2fe676a79f9f32d8153ecc17ee354864b893c"
+set "TILT_OUT=%MODELS%\geocalib-up.onnx"
+set "TILT_TMP=%DOWNLOAD_DIR%\geocalib-up.onnx.download"
 set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
 set "VERSION_TMP=%VENV%\runtime_version.txt.new"
 
@@ -289,7 +293,7 @@ echo No runtime files were updated.
 exit /b 1
 
 :ensure_packages
-"%PY%" -c "import importlib.metadata as m,sys; ok=(m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%'); import numpy,cv2,mediapipe,PIL; ok=ok and not any(d.metadata['Name'].lower() in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless') for d in m.distributions()); ok=ok and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn'); raise SystemExit(0 if ok else 1)" >nul 2>&1
+"%PY%" -c "import importlib.metadata as m,sys; import onnxruntime; ok=(m.version('onnxruntime')=='1.26.0' and m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%'); import numpy,cv2,mediapipe,PIL; ok=ok and not any(d.metadata['Name'].lower() in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless') for d in m.distributions()); ok=ok and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn'); raise SystemExit(0 if ok else 1)" >nul 2>&1
 if not errorlevel 1 (
     echo Existing Python packages OK.
     "%UV%" pip check --python "%PY%"
@@ -305,9 +309,9 @@ rem the single contrib distribution required by MediaPipe.
 "%UV%" pip uninstall --python "%PY%" opencv-python opencv-python-headless opencv-contrib-python-headless
 if errorlevel 1 exit /b 1
 if "%PIP_INSECURE%"=="1" (
-    "%UV%" pip install --python "%PY%" --upgrade --no-build --reinstall-package opencv-contrib-python "numpy==%NUMPY_VERSION%" "opencv-contrib-python==%OPENCV_VERSION%" "pillow>=10.3" "mediapipe==%MEDIAPIPE_VERSION%" --allow-insecure-host pypi.org --allow-insecure-host files.pythonhosted.org
+    "%UV%" pip install --python "%PY%" --upgrade --no-build --reinstall-package opencv-contrib-python "numpy==%NUMPY_VERSION%" "opencv-contrib-python==%OPENCV_VERSION%" "pillow>=10.3" "mediapipe==%MEDIAPIPE_VERSION%" "onnxruntime==1.26.0" --allow-insecure-host pypi.org --allow-insecure-host files.pythonhosted.org
 ) else (
-    "%UV%" pip install --python "%PY%" --upgrade --no-build --reinstall-package opencv-contrib-python "numpy==%NUMPY_VERSION%" "opencv-contrib-python==%OPENCV_VERSION%" "pillow>=10.3" "mediapipe==%MEDIAPIPE_VERSION%"
+    "%UV%" pip install --python "%PY%" --upgrade --no-build --reinstall-package opencv-contrib-python "numpy==%NUMPY_VERSION%" "opencv-contrib-python==%OPENCV_VERSION%" "pillow>=10.3" "mediapipe==%MEDIAPIPE_VERSION%" "onnxruntime==1.26.0"
 )
 if errorlevel 1 (
     if "%PIP_INSECURE%"=="1" (
@@ -329,7 +333,7 @@ if errorlevel 1 (
     echo [ERROR] Installed Python packages have dependency conflicts.
     exit /b 1
 )
-"%PY%" -c "import importlib.metadata as m,sys,numpy,cv2; ok=(m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%' and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn')); print('Python packages: NumPy',numpy.__version__,'| OpenCV',cv2.__version__); raise SystemExit(0 if ok else 1)"
+"%PY%" -c "import importlib.metadata as m,sys,numpy,cv2; import onnxruntime; ok=(m.version('onnxruntime')=='1.26.0' and m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%' and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn')); print('Python packages: NumPy',numpy.__version__,'| OpenCV',cv2.__version__); raise SystemExit(0 if ok else 1)"
 if errorlevel 1 (
     echo [ERROR] Python package validation failed.
     exit /b 1
@@ -393,6 +397,17 @@ if errorlevel 1 (
 call :verify_hash "%LANDMARK_OUT%" "%LANDMARK_SHA256%"
 if errorlevel 1 exit /b 1
 
+call :verify_hash "%TILT_OUT%" "%TILT_SHA256%"
+if errorlevel 1 (
+    echo Downloading geocalib-up.onnx...
+    call :download_verified "%TILT_URL%" "" "%TILT_TMP%" "%TILT_SHA256%" "geocalib-up.onnx"
+    if errorlevel 1 exit /b 1
+    copy /y "%TILT_TMP%" "%TILT_OUT%" >nul
+    if errorlevel 1 exit /b 1
+)
+call :verify_hash "%TILT_OUT%" "%TILT_SHA256%"
+if errorlevel 1 exit /b 1
+
 call :verify_hash "%HUMAN_OUT%" "%HUMAN_SHA256%"
 if errorlevel 1 (
     echo [ERROR] Installed human.onnx failed SHA-256 verification.
@@ -438,7 +453,7 @@ exit /b 0
 :self_test
 echo.
 echo Running runtime/model self-test...
-"%PY%" -c "import runpy,sys,os; from pathlib import Path; p=Path(sys.prefix); m=runpy.run_path(str(p / 'align-fit-api.pyw')); assert Path(m['MODEL_DIR']) == p / 'models'; assert Path(m['TEMP_DIR']) == p / 'tmp'; assert m['valid_preview_path'](str(p / 'tmp' / 'align_fit_1_2_3_4.jpg')); assert not m['valid_preview_path'](str(p / 'align_fit_1_2_3_4.jpg')); assert (p / 'Scripts' / 'pythonw.exe').is_file(); assert (p / 'launcher.vbs').is_file()"
+"%PY%" -c "import runpy,sys,os; from pathlib import Path; p=Path(sys.prefix); sys.path.insert(0,str(p)); import scene_tilt; scene_tilt.make_session(); m=runpy.run_path(str(p / 'align-fit-api.pyw')); assert Path(m['MODEL_DIR']) == p / 'models'; assert Path(m['TEMP_DIR']) == p / 'tmp'; assert m['valid_preview_path'](str(p / 'tmp' / 'align_fit_1_2_3_4.jpg')); assert not m['valid_preview_path'](str(p / 'align_fit_1_2_3_4.jpg')); assert (p / 'Scripts' / 'pythonw.exe').is_file(); assert (p / 'launcher.vbs').is_file()"
 if errorlevel 1 (
     echo [ERROR] Installed Python module self-test failed.
     exit /b 1
@@ -509,6 +524,7 @@ if exist "%UV_STAGE%" rmdir /s /q "%UV_STAGE%" >nul 2>&1
 if exist "%UV_ZIP_TMP%" del /f /q "%UV_ZIP_TMP%" >nul 2>&1
 if exist "%HUMAN_TMP%" del /f /q "%HUMAN_TMP%" >nul 2>&1
 if exist "%FACE_TMP%" del /f /q "%FACE_TMP%" >nul 2>&1
+if exist "%TILT_TMP%" del /f /q "%TILT_TMP%" >nul 2>&1
 if exist "%LANDMARK_TMP%" del /f /q "%LANDMARK_TMP%" >nul 2>&1
 if exist "%LAUNCHER_TMP%" del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 if exist "%VERSION_TMP%" del /f /q "%VERSION_TMP%" >nul 2>&1

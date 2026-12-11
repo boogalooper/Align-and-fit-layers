@@ -369,7 +369,7 @@ API_HOST = "127.0.0.1"
 API_PORT_SEND = 6321       # Python -> JSX
 API_PORT_LISTEN = 6320     # JSX -> Python
 TIMEOUT = 15 * 60
-SERVER_VERSION = "0.6.6"
+SERVER_VERSION = "0.6.7"
 
 # Models are installed with the private runtime, outside the Photoshop folder.
 # The installed module, models and previews share the same runtime root.
@@ -798,7 +798,7 @@ def check_analysis_cancelled(cancel_event):
         raise AnalysisCancelled()
 
 
-def analyze_image(path, portraits=False, cancel_event=None, image=None):
+def analyze_image(path, portraits=False, cancel_event=None, image=None, retained=None):
     check_analysis_cancelled(cancel_event)
     np, cv2, human_segmenter, face_detector = get_models()
     check_analysis_cancelled(cancel_event)
@@ -887,6 +887,8 @@ def analyze_image(path, portraits=False, cancel_event=None, image=None):
             visual_x = (bbox[0] + bbox[2]) * 0.5
         visual_x = max(float(bbox[0]), min(float(bbox[2]), float(visual_x)))
 
+    if retained is not None:
+        retained.extend(face_boxes)
     result = {
         "bbox": bbox,
         "faces": len(face_boxes),
@@ -1551,6 +1553,40 @@ def decode_preview_batch(batch,index,path):
     finally:safe_remove_preview(path)
 
 
+def level_preview(image, original, mapping, batch):
+    import cv2
+    from scene_tilt import estimate_scene
+    cancel = batch['cancel']
+    angle = estimate_scene(image[:,:,::-1], original['bbox'], cancel.is_set)
+    check_analysis_cancelled(cancel)
+    if not angle:
+        return original
+    h,w = image.shape[:2]
+    sx,sy,ox,oy = mapping
+    center = ((.5-ox)*w/sx-.5, (.5-oy)*h/sy-.5)
+    # OpenCV positive angles are counterclockwise. Photoshop uses clockwise.
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.)
+    upright = cv2.warpAffine(image,matrix,(w,h),flags=cv2.INTER_LINEAR)
+    faces = []
+    corrected = analyze_image(None,portraits=batch['portraits'],cancel_event=cancel,image=upright,retained=faces)
+    if (not corrected.get('bbox') or corrected['faces'] != original['faces']
+            or (original.get('portrait') and not corrected.get('portrait'))):
+        return original
+    # Mirror the safe rectangle used by the JSX placement solver. Avoid
+    # sacrificing faces at the edges just to straighten a group photograph.
+    c,s = math.cos(math.radians(angle)),abs(math.sin(math.radians(angle)))
+    width,height = w/sx,h/sy
+    factor = min(width/(width*c+height*s),height/(height*c+width*s))
+    edge = (1-factor)/2
+    for l,t,r,b in faces:
+        if min(ox+l/width, oy+t/height, 1-ox-r/width, 1-oy-b/height) < edge:
+            return original
+    if corrected.get('portrait') and oy+corrected['portrait']['head_top']/height < edge:
+        return original
+    corrected['rotation'] = -angle
+    return corrected
+
+
 def analyze_preview_batch(batch,item,decoded):
     acquired=False
     try:
@@ -1561,6 +1597,8 @@ def analyze_preview_batch(batch,item,decoded):
         if info is None:
             info=analyze_image(None,portraits=batch['portraits'],cancel_event=batch['cancel'],image=image)
             check_analysis_cancelled(batch['cancel'])
+            if batch['level'] and not item.get('leveled') and info.get('bbox'):
+                info=level_preview(image,info,item['mapping'],batch)
             info=map_preview_analysis(info,item['mapping'])
             info=store_cached_analysis(item.get('cache_key'),info,batch['portraits'])
         info['id']=item['id']
@@ -1577,7 +1615,7 @@ def handle_preview_batch(kind,payload,request_id,reply):
         with preview_batches_lock:
             if preview_batches:raise RuntimeError('Previous preview batch is still active')
             batch_id=uuid.uuid4().hex
-            batch=dict(cancel=threading.Event(),portraits=bool(payload.get('portraits')),jobs=[],finishing=False,
+            batch=dict(level=bool(payload.get('level')),cancel=threading.Event(),portraits=bool(payload.get('portraits')),jobs=[],finishing=False,
                        slots=threading.Semaphore(3),read_order=threading.Condition(),next_read=0,last=time.time())
             preview_batches[batch_id]=batch
         try:reply('answer',batch_id)

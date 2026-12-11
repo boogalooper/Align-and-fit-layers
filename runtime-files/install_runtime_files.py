@@ -19,7 +19,7 @@ def copy_checked(source: Path, destination: Path) -> None:
 
 
 def install(payload: Path, destination: Path, installer: Path) -> None:
-    required = ('align-fit-api.pyw', 'install_runtime_files.py')
+    required = ('scene_tilt.py', 'align-fit-api.pyw', 'install_runtime_files.py')
     for name in required:
         if not (payload / name).is_file():
             raise FileNotFoundError(payload / name)
