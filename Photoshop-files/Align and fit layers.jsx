@@ -19,7 +19,7 @@
 
 // true: JPEG via opened prepared Smart Object; false/absent: direct PSB.
 const USE_LEGACY_JPEG = false;
-var SCRIPT_VERSION = '0.7.16',
+var SCRIPT_VERSION = '0.7.18',
     SCRIPT_NAME = 'Align and fit layers',
     UUID = '5a2946a7-c3d1-430b-8527-c854f5bb7241',
     API_HOST = '127.0.0.1',
@@ -164,7 +164,7 @@ function runPreparedStages() {
         if (cfg.engine == 'python') {
             app.changeProgressText(L(str.startPython));
             afApi = new analysisApi(API_HOST, API_PORT_SEND, API_PORT_LISTEN, apiFile, runtimeInfo);
-            afApi.init();
+            runCtx.pythonReady = afApi.init();
 
             // Preview generation is one history step and one Undo, so the source
             // layers/clipping stack return exactly to the pre-analysis state.
@@ -374,6 +374,7 @@ function prepareAnalysisCache() {
     }
     // Layer identity is independent of selection and undo/redo history.
     // One batch lookup before any preview is made. Errors fall back to analysis.
+    if (!ctx.pythonReady) return;
     var result;
     try { result = afApi.sendPayload('analysis_cache', { items: items, portraits: !!cfg.portraits }, MATCH_DELAY); }
     catch (e) { if (e.number == 8007) throw e; return; }
@@ -404,7 +405,8 @@ function preparePythonStage() {
     ctx.previewLayerCount=doc.getProperty('numberOfLayers');
     ctx.previewError=null;
     try {
-        ctx.analysisBatch=afApi.sendPayload('batch_begin',{portraits:!!cfg.portraits,level:!!cfg.levelScene},MATCH_DELAY);
+        ctx.submittedPreviews = 0;
+        if (ctx.pythonReady) sendPreparedPreviews();
         app.displayDialogs=DialogModes.NO;
         try {ctx.sourceDoc.suspendHistory('Prepare Align and Fit previews','preparePythonPreviewsLoop();');}
         catch(e) {ctx.previewError=e;}
@@ -415,6 +417,11 @@ function preparePythonStage() {
         if(ctx.previewError) throw ctx.previewError;
         if(ctx.items.length!=ctx.previewTargetIds.length) throw new Error('Python preview preparation is incomplete');
         reselectLayers(ctx.targetIds);
+        if (!ctx.pythonReady) {
+            app.changeProgressText(L(str.startPython));
+            ctx.pythonReady = afApi.waitForStartup();
+            sendPreparedPreviews();
+        }
     } catch(e) {
         if(ctx.analysisBatch) {
             try {afApi.sendPayload('batch_abort',{batch_id:ctx.analysisBatch},MATCH_DELAY);} catch(ignore) {}
@@ -463,8 +470,21 @@ function preparePythonPreviewChunk(i) {
     var preview=exportLayerPreview(runCtx.sourceDoc,id,i,runCtx.tempFiles);
     preview.leveled=!!meta.safeArea;
     preview.cache_key=runCtx.analysisCacheKeys[String(id)] || null;
-    afApi.sendPayload('batch_add',{batch_id:runCtx.analysisBatch,index:runCtx.items.length,item:preview},MATCH_DELAY);
     runCtx.items.push(preview);
+    if (runCtx.pythonReady) sendPreparedPreviews();
+}
+
+function sendPreparedPreviews() {
+    var ctx = runCtx;
+    if (!ctx.analysisBatch) {
+        ctx.analysisBatch = afApi.sendPayload('batch_begin',
+            {portraits:!!cfg.portraits, level:!!cfg.levelScene}, MATCH_DELAY);
+    }
+    while (ctx.submittedPreviews < ctx.items.length) {
+        var index = ctx.submittedPreviews;
+        afApi.sendPayload('batch_add', {batch_id:ctx.analysisBatch, index:index, item:ctx.items[index]}, MATCH_DELAY);
+        ctx.submittedPreviews++;
+    }
 }
 
 function pythonAnalysisProgressChunk() {
@@ -2694,7 +2714,11 @@ function analysisApi(apiHost, portSend, portListen, apiFile, runtime) {
             throw new Error('Cannot start AlignFit runtime: ' + e.message);
         }
 
-        result = waitForHandshake(INIT_DELAY);
+        return false;
+    };
+
+    this.waitForStartup = function () {
+        var result = waitForHandshake(INIT_DELAY);
         if (isSuccessHandshake(result)) return true;
         if (result && result.type == 'error') {
             sendMessage({ type: 'exit', message: '' }, 250, true, false);

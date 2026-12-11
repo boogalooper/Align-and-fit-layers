@@ -247,19 +247,31 @@ def _single_layer(f, offset, length, version, depth, mode, canvas_w, canvas_h):
             planes[cid]=_layer_plane(read(size),w,h,depth,version,alpha=cid==-1)
         else:
             f.seek(size,1)
-    rgb = np.stack([planes[i] for i in range(colors)],axis=2)
-    if colors==1:
-        rgb=np.repeat(rgb,3,axis=2)
-    if -1 in planes or opacity!=255 or fill!=255:
-        a=planes[-1].astype(np.uint32) if -1 in planes else np.full((h,w),255,np.uint32)
-        a=(a*opacity*fill+32512)//65025
-        a=a[:,:,None]
-        rgb=((rgb.astype(np.uint32)*a+255*(255-a)+127)//255).astype(np.uint8)
-    canvas=np.full((canvas_h,canvas_w,3),255,np.uint8)
-    x0,y0,x1,y1=max(0,left),max(0,top),min(canvas_w,right),min(canvas_h,bottom)
-    if x1>x0 and y1>y0:
-        canvas[y0:y1,x0:x1]=rgb[y0-top:y1-top,x0-left:x1-left]
-    return np.ascontiguousarray(canvas[:,:,::-1])
+    if colors == 3:
+        bgr = np.stack((planes[2], planes[1], planes[0]), axis=2)
+    else:
+        bgr = np.repeat(planes[0][:, :, None], 3, axis=2)
+    if -1 in planes or opacity != 255 or fill != 255:
+        alpha = planes.get(-1)
+        if opacity != 255 or fill != 255 or alpha.min() != 255:
+            # uint16 holds the weighted sum (<=65025) plus rounding.
+            if alpha is None:
+                weight = (255 * opacity * fill + 32512) // 65025
+            elif opacity == 255 and fill == 255:
+                weight = alpha.astype(np.uint16)[:, :, None]
+            else:
+                weight = ((alpha.astype(np.uint32) * opacity * fill + 32512)
+                          // 65025).astype(np.uint16)[:, :, None]
+            bgr = ((bgr.astype(np.uint16) * weight + 255 * (255 - weight) + 127)
+                   // 255).astype(np.uint8)
+    if left == 0 and top == 0 and w == canvas_w and h == canvas_h:
+        return bgr
+    canvas = np.full((canvas_h, canvas_w, 3), 255, np.uint8)
+    x0, y0 = max(0, left), max(0, top)
+    x1, y1 = min(canvas_w, right), min(canvas_h, bottom)
+    if x1 > x0 and y1 > y0:
+        canvas[y0:y1, x0:x1] = bgr[y0-top:y1-top, x0-left:x1-left]
+    return canvas
 
 
 def read_detector_image(path):
@@ -798,7 +810,7 @@ def check_analysis_cancelled(cancel_event):
         raise AnalysisCancelled()
 
 
-def analyze_image(path, portraits=False, cancel_event=None, image=None, retained=None):
+def analyze_image(path, portraits=False, cancel_event=None, image=None, retained=None, defer_portrait=False):
     check_analysis_cancelled(cancel_event)
     np, cv2, human_segmenter, face_detector = get_models()
     check_analysis_cancelled(cancel_event)
@@ -902,16 +914,25 @@ def analyze_image(path, portraits=False, cancel_event=None, image=None, retained
     # Require one raw AND one retained detection: a group must not become a
     # portrait merely because a second small face was filtered out.
     if portraits and len(face_boxes) == 1 and len(face_detections) == 1 and bbox is not None:
-        check_analysis_cancelled(cancel_event)
-        try:
-            result["portrait"] = portrait_measurements(image, face_boxes[0], bbox, np, cv2,
-                portrait_mask, portrait_origin)
-            if result["portrait"] is None:
-                result["portrait_error"] = "Unreliable face landmarks"
-        except Exception as exc:
-            result["portrait_error"] = str(exc)
+        result['_portrait_inputs'] = (face_boxes[0], portrait_mask, portrait_origin)
+        if not defer_portrait:
+            finish_portrait(result, image, cancel_event)
     return result
 
+
+def finish_portrait(result, image, cancel_event):
+    inputs = result.pop('_portrait_inputs', None)
+    if inputs is None:
+        return
+    check_analysis_cancelled(cancel_event)
+    face, mask, origin = inputs
+    np, cv2 = _load_dependencies()[:2]
+    try:
+        result['portrait'] = portrait_measurements(image, face, result['bbox'], np, cv2, mask, origin)
+        if result['portrait'] is None:
+            result['portrait_error'] = 'Unreliable face landmarks'
+    except Exception as exc:
+        result['portrait_error'] = str(exc)
 
 
 # Lazy imports keep the existing geometric/group workflow independent of
@@ -1568,9 +1589,8 @@ def level_preview(image, original, mapping, batch):
     matrix = cv2.getRotationMatrix2D(center, angle, 1.)
     upright = cv2.warpAffine(image,matrix,(w,h),flags=cv2.INTER_LINEAR)
     faces = []
-    corrected = analyze_image(None,portraits=batch['portraits'],cancel_event=cancel,image=upright,retained=faces)
-    if (not corrected.get('bbox') or corrected['faces'] != original['faces']
-            or (original.get('portrait') and not corrected.get('portrait'))):
+    corrected = analyze_image(None,portraits=batch['portraits'],cancel_event=cancel,image=upright,retained=faces,defer_portrait=True)
+    if not corrected.get('bbox') or corrected['faces'] != original['faces']:
         return original
     # Mirror the safe rectangle used by the JSX placement solver. Avoid
     # sacrificing faces at the edges just to straighten a group photograph.
@@ -1580,6 +1600,11 @@ def level_preview(image, original, mapping, batch):
     edge = (1-factor)/2
     for l,t,r,b in faces:
         if min(ox+l/width, oy+t/height, 1-ox-r/width, 1-oy-b/height) < edge:
+            return original
+    finish_portrait(corrected, upright, cancel)
+    if not corrected.get('portrait') and '_portrait_inputs' in original:
+        finish_portrait(original, image, cancel)
+        if original.get('portrait'):
             return original
     if corrected.get('portrait') and oy+corrected['portrait']['head_top']/height < edge:
         return original
@@ -1595,10 +1620,13 @@ def analyze_preview_batch(batch,item,decoded):
         if isinstance(image,Exception):raise image
         info=read_cached_analysis(item.get('cache_key'),batch['portraits'])
         if info is None:
-            info=analyze_image(None,portraits=batch['portraits'],cancel_event=batch['cancel'],image=image)
+            leveling = batch['level'] and not item.get('leveled')
+            info=analyze_image(None,portraits=batch['portraits'],cancel_event=batch['cancel'],
+                               image=image,defer_portrait=leveling)
             check_analysis_cancelled(batch['cancel'])
-            if batch['level'] and not item.get('leveled') and info.get('bbox'):
+            if leveling and info.get('bbox'):
                 info=level_preview(image,info,item['mapping'],batch)
+                finish_portrait(info, image, batch['cancel'])
             info=map_preview_analysis(info,item['mapping'])
             info=store_cached_analysis(item.get('cache_key'),info,batch['portraits'])
         info['id']=item['id']
