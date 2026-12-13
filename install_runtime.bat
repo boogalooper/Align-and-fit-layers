@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=14"
-set "SCRIPT_VERSION=0.7.16"
+set "INSTALLER_VERSION=16"
+set "SCRIPT_VERSION=0.7.23"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AlignFitRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"
@@ -182,6 +182,10 @@ if not exist "%PAYLOAD%\install_runtime_files.py" (
     echo [ERROR] Missing runtime-files\install_runtime_files.py.
     exit /b 1
 )
+if not exist "%PAYLOAD%\stop_server.ps1" (
+    echo [ERROR] Missing runtime-files\stop_server.ps1. Extract the complete archive.
+    exit /b 1
+)
 exit /b 0
 
 :ensure_uv
@@ -276,21 +280,12 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-if not exist "%PY%" goto :check_ports_fallback
-"%PY%" -c "import socket; import sys; sockets=[socket.socket() for _ in range(2)]; [s.settimeout(0.3) for s in sockets]; used=any(s.connect_ex(('127.0.0.1',p))==0 for s,p in zip(sockets,(6320,6321))); [s.close() for s in sockets]; sys.exit(10 if used else 0)" >nul 2>&1
-if errorlevel 10 goto :ports_blocked
-if not errorlevel 1 exit /b 0
-:check_ports_fallback
-rem Never terminate an unrelated service or an active analysis. Check both ports
-rem before changing the environment, even on a clean installation.
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; try { $listeners=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners(); if ($listeners | Where-Object { $_.Port -in 6320,6321 }) { exit 1 }; exit 0 } catch { exit 2 }"
-if errorlevel 1 goto :ports_blocked
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PAYLOAD%\stop_server.ps1" -Runtime "%RUNTIME%"
+if errorlevel 1 (
+    echo No runtime files were updated.
+    exit /b 1
+)
 exit /b 0
-:ports_blocked
-echo [ERROR] Cannot confirm that TCP ports 6320 and 6321 are free.
-echo Finish the running operation and wait for the 15-minute server idle timeout.
-echo No runtime files were updated.
-exit /b 1
 
 :ensure_packages
 "%PY%" -c "import importlib.metadata as m,sys; import onnxruntime; ok=(m.version('onnxruntime')=='1.26.0' and m.version('numpy')=='%NUMPY_VERSION%' and m.version('mediapipe')=='%MEDIAPIPE_VERSION%' and m.version('opencv-contrib-python')=='%OPENCV_VERSION%'); import numpy,cv2,mediapipe,PIL; ok=ok and not any(d.metadata['Name'].lower() in ('opencv-python','opencv-python-headless','opencv-contrib-python-headless') for d in m.distributions()); ok=ok and hasattr(cv2,'FaceDetectorYN') and hasattr(cv2,'dnn'); raise SystemExit(0 if ok else 1)" >nul 2>&1
@@ -539,8 +534,8 @@ echo ==============================================
 echo Installation failed or was cancelled.
 echo ==============================================
 echo Existing verified models and runtime files were not deliberately removed.
-echo If the message mentions TCP ports, wait for the AlignFit Python server
-echo to exit and run the installer again.
+echo If the server is busy, finish the operation and retry.
+echo For an older server, confirm shutdown only after AlignFit has finished.
 echo.
 pause
 exit /b 1

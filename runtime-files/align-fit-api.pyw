@@ -381,7 +381,7 @@ API_HOST = "127.0.0.1"
 API_PORT_SEND = 6321       # Python -> JSX
 API_PORT_LISTEN = 6320     # JSX -> Python
 TIMEOUT = 15 * 60
-SERVER_VERSION = "0.6.7"
+SERVER_VERSION = "0.6.9"
 
 # Models are installed with the private runtime, outside the Photoshop folder.
 # The installed module, models and previews share the same runtime root.
@@ -405,6 +405,7 @@ SIZE_WEIGHT = 0.75
 
 last_request_time = time.time()
 active_requests = 0
+server_stopping = False
 analysis_requests = {}
 activity_lock = threading.Lock()
 model_lock = threading.Lock()
@@ -1512,8 +1513,11 @@ def receive_json(client_socket):
 def request_started():
     global last_request_time, active_requests
     with activity_lock:
+        if server_stopping:
+            return False
         active_requests += 1
         last_request_time = time.time()
+        return True
 
 
 def request_finished():
@@ -1525,10 +1529,81 @@ def request_finished():
         last_request_time = time.time()
 
 
-preview_read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='fit-preview')
-preview_analysis_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='fit-analysis')
+def available_memory():
+    """Available physical RAM; unknown is intentionally a conservative profile."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD)] + [
+                    (name, ctypes.c_ulonglong) for name in (
+                        'total_phys', 'avail_phys', 'total_page', 'avail_page',
+                        'total_virtual', 'avail_virtual', 'avail_extended_virtual')]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.avail_phys
+        else:
+            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 0
+
+
+def cpu_profile(cpus, available):
+    # Keep one shared instance of every model. Bound both the outer pipeline
+    # and the native thread pools, leaving resources for Photoshop.
+    gib = 1024 ** 3
+    if cpus >= 12 and available >= 8 * gib:
+        return 2, 3, 4, 4, 4  # readers, analyses, slots, OpenCV, GeoCalib
+    if cpus >= 4 and available >= 4 * gib:
+        threads = 2 if cpus >= 6 else 1
+        return 2, 2, 3, threads, threads
+    threads = 2 if cpus >= 6 and available >= 2 * gib else 1
+    return 1, 1, 2, threads, threads
+
+
+READ_WORKERS, ANALYSIS_WORKERS, PREVIEW_SLOTS, CV_THREADS, TILT_THREADS = cpu_profile(
+    os.cpu_count() or 1, available_memory())
+preview_read_pool = ThreadPoolExecutor(max_workers=READ_WORKERS, thread_name_prefix='fit-preview')
+preview_analysis_pool = ThreadPoolExecutor(max_workers=ANALYSIS_WORKERS, thread_name_prefix='fit-analysis')
+# Share the slot budget across batches: a cancelled batch can still have native
+# inference in flight when the next operation starts.
+preview_slots = threading.BoundedSemaphore(PREVIEW_SLOTS)
 preview_batches = {}
 preview_batches_lock = threading.Lock()
+preview_work_lock = threading.Lock()
+pending_preview_work = 0
+
+
+def track_preview_work(future):
+    global pending_preview_work
+    with preview_work_lock:
+        pending_preview_work += 1
+
+    def finished(_):
+        global pending_preview_work
+        with preview_work_lock:
+            pending_preview_work -= 1
+
+    future.add_done_callback(finished)
+    return future
+
+
+def begin_shutdown(idle_only=False):
+    """Atomically stop accepting work; cancelled batches may still have workers."""
+    global server_stopping
+    with activity_lock, preview_batches_lock, preview_work_lock:
+        if server_stopping or active_requests or preview_batches or pending_preview_work:
+            return False
+        if idle_only and time.time() - last_request_time <= TIMEOUT:
+            return False
+        server_stopping = True
+        return True
+
 
 
 def map_preview_analysis(info, mapping):
@@ -1578,7 +1653,7 @@ def level_preview(image, original, mapping, batch):
     import cv2
     from scene_tilt import estimate_scene
     cancel = batch['cancel']
-    angle = estimate_scene(image[:,:,::-1], original['bbox'], cancel.is_set)
+    angle = estimate_scene(image[:,:,::-1], original['bbox'], cancel.is_set, threads=TILT_THREADS)
     check_analysis_cancelled(cancel)
     if not angle:
         return original
@@ -1644,7 +1719,7 @@ def handle_preview_batch(kind,payload,request_id,reply):
             if preview_batches:raise RuntimeError('Previous preview batch is still active')
             batch_id=uuid.uuid4().hex
             batch=dict(level=bool(payload.get('level')),cancel=threading.Event(),portraits=bool(payload.get('portraits')),jobs=[],finishing=False,
-                       slots=threading.Semaphore(3),read_order=threading.Condition(),next_read=0,last=time.time())
+                       slots=preview_slots,read_order=threading.Condition(),next_read=0,last=time.time())
             preview_batches[batch_id]=batch
         try:reply('answer',batch_id)
         except Exception:
@@ -1668,8 +1743,8 @@ def handle_preview_batch(kind,payload,request_id,reply):
             if type(item.get('id')) is not int or not valid_preview_path(path):raise ValueError('Invalid preview path/layer')
             if not isinstance(mapping,list) or len(mapping)!=4 or not all(type(v) in (int,float) and math.isfinite(v) for v in mapping) or min(mapping[:2])<=0:
                 raise ValueError('Invalid preview mapping')
-            decoded=preview_read_pool.submit(decode_preview_batch,batch,index,path)
-            batch['jobs'].append(preview_analysis_pool.submit(analyze_preview_batch,batch,item,decoded))
+            decoded=track_preview_work(preview_read_pool.submit(decode_preview_batch,batch,index,path))
+            batch['jobs'].append(track_preview_work(preview_analysis_pool.submit(analyze_preview_batch,batch,item,decoded)))
         reply('answer',True)
     elif kind=='batch_abort':
         batch['cancel'].set()
@@ -1713,6 +1788,22 @@ def handle_client(client_socket, server):
             payload = message.get("message")
             request_id = message.get("request_id")
 
+            # Installer uses the incoming socket, not the Photoshop callback port.
+            if msg_type == "installer_shutdown" and payload == "AlignFitRuntime":
+                stopping = begin_shutdown()
+                try:
+                    response = {"service": "AlignFitRuntime", "status": "stopping" if stopping else "busy"}
+                    client_socket.sendall((json.dumps(response) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+                finally:
+                    if stopping:
+                        try:
+                            server.close()
+                        finally:
+                            os._exit(0)
+                return
+
             # Fire-and-forget: Photoshop has already stopped listening when it
             # cancels. Keep the loaded models, but stop processing this batch.
             if msg_type == "cancel":
@@ -1728,7 +1819,8 @@ def handle_client(client_socket, server):
                     out["request_id"] = request_id
                 send_data_to_jsx(out)
 
-            request_started()
+            if not request_started():
+                return
             started = True
 
             if msg_type == "handshake":
@@ -1773,13 +1865,12 @@ def timeout_watcher():
     while True:
         time.sleep(5)
         expire_preview_batches()
-        with activity_lock:
-            idle = not preview_batches and active_requests == 0 and (time.time() - last_request_time > TIMEOUT)
-        if idle:
+        if begin_shutdown(idle_only=True):
             os._exit(0)
 
 
 def start_server():
+    _load_dependencies()[1].setNumThreads(CV_THREADS)
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((API_HOST, API_PORT_LISTEN))

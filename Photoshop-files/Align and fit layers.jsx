@@ -19,7 +19,7 @@
 
 // true: JPEG via opened prepared Smart Object; false/absent: direct PSB.
 const USE_LEGACY_JPEG = false;
-var SCRIPT_VERSION = '0.7.18',
+var SCRIPT_VERSION = '0.7.23',
     SCRIPT_NAME = 'Align and fit layers',
     UUID = '5a2946a7-c3d1-430b-8527-c854f5bb7241',
     API_HOST = '127.0.0.1',
@@ -27,7 +27,7 @@ var SCRIPT_VERSION = '0.7.18',
     API_PORT_LISTEN = 6321,
     API_FILE = 'align-fit-api.pyw',
     RUNTIME_NAME = 'AlignFitRuntime',
-    EXPECTED_SERVER_VERSION = '0.6.7',
+    EXPECTED_SERVER_VERSION = '0.6.9',
     PREVIEW_MAX = 1280,
     FINAL_BLEED_PX = 2,
     INIT_DELAY = 15000,
@@ -114,7 +114,7 @@ function runWithPhotoshopProgress() {
 }
 
 function runScript() {
-    var runError = null;
+    var runError = null, sourceActive = true;
     try {
         cleanupStaleTempFiles();
         if (app.doProgressSegmentTask(10, 0, 100, 'prepareRunContextStage();') === false) throw makeUserCancelError();
@@ -127,9 +127,11 @@ function runScript() {
         // Never leave a partly aligned document after an error or ESC.
         // Restoring history here is safe because no further transforms are run.
         try {
-            if (runCtx && runCtx.sourceDoc && runCtx.startHistoryState) {
-                app.activeDocument = runCtx.sourceDoc;
-                runCtx.sourceDoc.activeHistoryState = runCtx.startHistoryState;
+            if (runCtx && runCtx.sourceDoc) {
+                sourceActive = false;
+                activateDocumentIfNeeded(runCtx.sourceID);
+                sourceActive = true;
+                if (runCtx.startHistoryState) runCtx.sourceDoc.activeHistoryState = runCtx.startHistoryState;
             }
         } catch (historyRestoreError) { }
     } finally {
@@ -143,8 +145,7 @@ function runScript() {
             runCtx.analysisBatch=null;
         }
         try { if (runCtx && runCtx.tempFiles) cleanupTempFiles(runCtx.tempFiles); } catch (cleanupError) { }
-        try { if (runCtx && runCtx.sourceDoc) app.activeDocument = runCtx.sourceDoc; } catch (docError) { }
-        try { if (runCtx && runCtx.targetIds) reselectLayers(runCtx.targetIds); } catch (selectError) { }
+        try { if (sourceActive && runCtx && runCtx.targetIds) reselectLayers(runCtx.targetIds); } catch (selectError) { }
     }
     if (runCtx) runCtx.placementSolutions = null;
     if (runError) throw runError;
@@ -197,6 +198,7 @@ function runPreparedStages() {
 
 function createRunContext() {
     var sourceDoc = activeDocument,
+        sourceID = doc.getProperty('documentID'),
         targetList = doc.getProperty('targetLayersIDs'),
         targetIds = [],
         layerMeta = {},
@@ -211,16 +213,8 @@ function createRunContext() {
     var clippedAtStart = 0;
     for (var mi = 0; mi < targetIds.length; mi++) {
         var mid = targetIds[mi], info = metadata.byId(mid),
-            isClipped = info.clipped;
-        layerMeta[String(mid)] = {
-            name: info.name,
-            color: info.color,
-            visible: info.visible,
-            smartObject: info.smartObject,
-            kind:info.kind, bounds:info.bounds,
-            clipped: isClipped,
-            clippingBaseId: null
-        };
+            isClipped = metadata.get(info, 'group');
+        layerMeta[String(mid)] = { clipped: isClipped, clippingBaseId: null };
         if (isClipped) clippedAtStart++;
         preparationProgress(30 * (mi + 1), 100 * targetIds.length);
     }
@@ -232,37 +226,43 @@ function createRunContext() {
         allowUnmatched = false,
         allowedMissingByColor = {},
         plannedFrameColors = {},
+        frameColors = {},
         plannedFrames = [];
 
     if (allClippedAtStart) {
         // Existing clipping structure is authoritative only when every selected
-        // layer was clipped at script start.
+        // layer was clipped at script start. Link selected IDs to stack indices
+        // once, so walking a chain does not read their group flag or ID again.
+        for (var ci = 0; ci < targetIds.length; ci++) metadata.index(metadata.byId(targetIds[ci]));
         for (var ci = 0; ci < targetIds.length; ci++) {
             var cid = targetIds[ci], baseId = metadata.clippingBase(cid);
-            if (!baseId) throw new Error('Cannot find clipping base for layer: ' + layerMeta[String(cid)].name);
+            if (!baseId) throw new Error('Cannot find clipping base for layer: ' + metadata.get(metadata.byId(cid), 'name'));
             layerMeta[String(cid)].clippingBaseId = baseId;
             preparationProgress(30 + 70 * (ci + 1) / targetIds.length, 100);
         }
     } else {
         // Decide normal-vs-fallback BEFORE object detection. This prevents the
         // common-reference layer from being unnecessarily analyzed as a subject.
-        var selectedSet = {}, subjectCounts = {}, from = metadata.backgroundOffset ? 0 : 1,
+        var selectedIndices = {}, subjectCounts = {}, from = metadata.backgroundOffset ? 0 : 1,
             len = doc.getProperty('numberOfLayers');
         for (var si = 0; si < targetIds.length; si++) {
-            selectedSet[String(targetIds[si])] = true;
-            var sc = String(layerMeta[String(targetIds[si])].color);
+            var id = targetIds[si], info = metadata.byId(id),
+                sc = metadata.get(info, 'color')[1];
+            selectedIndices[String(metadata.index(info))] = true;
+            layerMeta[String(id)].color = sc;
             subjectCounts[sc] = (subjectCounts[sc] || 0) + 1;
         }
         for (var li = from; li <= len; li++) {
-            var info = metadata.byIndex(li);
             preparationProgress(30 + 70 * (li - from + 1) / Math.max(1, len - from + 1), 100);
-            if (info.section == 'layerSectionEnd') continue;
-            var lid = info.id;
-            if (selectedSet[String(lid)]) continue;
-            var lc = info.color;
-            if (lc == 'none') continue;
+            if (selectedIndices[String(li)]) continue;
+            var info = metadata.byIndex(li);
+            if (metadata.get(info, 'layerSection')[1] == 'layerSectionEnd') continue;
+            var lc = metadata.get(info, 'color')[1];
+            if (lc == 'none' || !subjectCounts[lc]) continue;
+            var lid = metadata.id(info);
             if (!plannedFrameColors[lc]) plannedFrameColors[lc] = [];
             plannedFrameColors[lc].push(lid);
+            frameColors[String(lid)] = lc;
         }
 
         var matchable = 0, shortage = [], missingTotal = 0;
@@ -308,8 +308,16 @@ function createRunContext() {
         }
     }
 
+    // Only subjects need names for preview/alignment. Geometry for Python is
+    // collected separately before preview generation, not during frame search.
+    for (var si = 0; si < subjectTargetIds.length; si++) {
+        var id = subjectTargetIds[si];
+        layerMeta[String(id)].name = metadata.get(metadata.byId(id), 'name');
+    }
+
     return {
         sourceDoc: sourceDoc,
+        sourceID: sourceID,
         stackIndexOffset: metadata.backgroundOffset,
         startHistoryState: sourceDoc.activeHistoryState,
         targetIds: targetIds,
@@ -323,6 +331,7 @@ function createRunContext() {
         framesById: {},
         placementSolutions: null,
         plannedFrames: plannedFrames,
+        frameColors: frameColors,
         assignments: null,
         selectedFallback: selectedFallback,
         allowUnmatched: allowUnmatched,
@@ -358,15 +367,18 @@ function prepareAnalysisCache() {
     var ctx = runCtx, items = [], i;
     ctx.analysisCacheKeys = {};
     ctx.previewTargetIds = ctx.subjectTargetIds.slice(0);
-    var session = analysisCacheSession(), documentId = String(doc.getProperty('documentID'));
+    var session = analysisCacheSession(), documentId = String(ctx.sourceID);
     for (i = 0; i < ctx.subjectTargetIds.length; i++) {
         var id = ctx.subjectTargetIds[i], meta = ctx.layerMeta[String(id)],
-            name = meta.name,
-            key = session + '|' + documentId + '|' + id + '|' +
+            name = meta.name;
+        meta.kind = lr.getProperty('layerKind', false, id);
+        // Photoshop layerKind 5 is a Smart Object (embedded or linked).
+        meta.smartObject = meta.kind == 5;
+        var key = session + '|' + documentId + '|' + id + '|' +
                 (meta.smartObject ? 'S' : 'R') + '|' + name.length + ':' + name + '|' + PREVIEW_MAX + '|' +
                 (typeof USE_LEGACY_JPEG!='undefined' && USE_LEGACY_JPEG===true?'jpg':'psb');
         meta.levelKey = UUID + '.level.' + documentId + '.' + id;
-        meta.safeArea = readSafeArea(meta.levelKey, meta.bounds);
+        meta.safeArea = readSafeArea(meta.levelKey, meta, id);
         key += cfg.levelScene ? '|tilt' : '|flat';
         if (meta.safeArea) key += '|done|' + meta.safeArea.join(',');
         ctx.analysisCacheKeys[String(id)] = key;
@@ -397,10 +409,15 @@ function preparePythonStage() {
     var ctx=runCtx, oldDialogs=app.displayDialogs;
     prepareAnalysisCache();
     if(!ctx.previewTargetIds.length) return;
-    var info=doc.getDocumentInfo();
-    if(!info || (info.mode!='RGBColor' && info.mode!='RGBColorMode') || (info.depth!=8 && info.depth!=16 && info.depth!=32))
+    var mode=doc.getProperty('mode')[1], depth=doc.getProperty('depth');
+    if((mode!='RGBColor' && mode!='RGBColorMode') || (depth!=8 && depth!=16 && depth!=32))
         throw new Error(L({ru:'Для Python-анализа нужен документ RGB, 8/16/32 бита на канал. Выберите Изображение → Режим → RGB.',en:'Python analysis requires an RGB document, 8/16/32 bits per channel. Choose Image > Mode > RGB Color.'}));
     if(!isFiniteNumber(PREVIEW_MAX) || PREVIEW_MAX<=0) throw new Error('Invalid PREVIEW_MAX');
+    // Snapshot only layers that really need previews, before any layer changes.
+    for (var i = 0; i < ctx.previewTargetIds.length; i++) {
+        var id = ctx.previewTargetIds[i], meta = ctx.layerMeta[String(id)];
+        if (!meta.bounds) meta.bounds = doc.descToObject(lr.getProperty('boundsNoEffects', false, id));
+    }
     ctx.previewHistory=ctx.sourceDoc.activeHistoryState;
     ctx.previewLayerCount=doc.getProperty('numberOfLayers');
     ctx.previewError=null;
@@ -434,7 +451,8 @@ function preparePythonStage() {
 function previewHistoryBoundary() {}
 function restorePythonPreviewHistory() {
     var ctx=runCtx;
-    app.activeDocument=ctx.sourceDoc;
+    // PSB export does not change the active document. Recover context only on error.
+    if (ctx.previewError) activateDocumentIfNeeded(ctx.sourceID);
     ctx.sourceDoc.suspendHistory('Prepare Align and Fit previews','previewHistoryBoundary();');
     ctx.sourceDoc.activeHistoryState=ctx.previewHistory;
     if(doc.getProperty('numberOfLayers')!=ctx.previewLayerCount) throw new Error('Preview history did not restore the layer count');
@@ -462,12 +480,11 @@ function preparePythonPreviewChunk(i) {
     var id=runCtx.previewTargetIds[i],meta=runCtx.layerMeta[String(id)],
         text=L(str.prepareImages)+': '+(i+1)+'/'+runCtx.previewTargetIds.length+' — '+meta.name;
     app.changeProgressText(text);
-    app.activeDocument=runCtx.sourceDoc;
     lr.selectLayer(id);
-    if(!meta.visible) lr.setLayerVisiblity(id,true);
+    if(!lr.getProperty('visible', false, id)) lr.setLayerVisiblity(id,true);
     runCtx.previewTouched=true;
     protectTemporarySmartObjectName(id,meta.name);
-    var preview=exportLayerPreview(runCtx.sourceDoc,id,i,runCtx.tempFiles);
+    var preview=exportLayerPreview(runCtx.sourceID,id,i,runCtx.tempFiles);
     preview.leveled=!!meta.safeArea;
     preview.cache_key=runCtx.analysisCacheKeys[String(id)] || null;
     runCtx.items.push(preview);
@@ -525,14 +542,14 @@ function prepareAutoCutoutStage() {
             throw new Error('Photoshop object measurement incomplete.');
         }
         app.changeProgressText(L(str.restoreLayers));
-        undoPreviewHistory(ctx.sourceDoc);
+        undoPreviewHistory();
         ctx.previewRestored = true;
         reselectLayers(ctx.targetIds);
     } catch (e) {
         try {
             if (ctx.previewTouched && !ctx.previewRestored) {
-                app.activeDocument = ctx.sourceDoc;
-                undoPreviewHistory(ctx.sourceDoc);
+                activateDocumentIfNeeded(ctx.sourceID);
+                undoPreviewHistory();
                 ctx.previewRestored = true;
                 reselectLayers(ctx.targetIds);
             }
@@ -558,11 +575,10 @@ function prepareAutoCutoutChunk(i) {
         text = L(str.detectBounds) + ': ' + (i + 1) + '/' + runCtx.subjectTargetIds.length + ' — ' + name;
     app.changeProgressText(text);
     $.sleep(0);
-    app.activeDocument = runCtx.sourceDoc;
     lr.selectLayer(id);
-    if (!meta.visible) lr.setLayerVisiblity(id, true);
+    if (!lr.getProperty('visible', false, id)) lr.setLayerVisiblity(id, true);
     runCtx.previewTouched = true;
-    var measured = measureAutoCutoutInSmartObject(runCtx.sourceDoc, id);
+    var measured = measureAutoCutoutInSmartObject(runCtx.sourceID, id);
     // A layer on which Select Subject found nothing is not fatal. Keep a result
     // entry so collectSubjectChunk() can fall back to this layer's own bounds
     // without changing the engine for the rest of the selection.
@@ -570,37 +586,35 @@ function prepareAutoCutoutChunk(i) {
     runCtx.analysisMap[String(id)] = measured;
 }
 
-function measureAutoCutoutInSmartObject(sourceDoc, id) {
-    var smartDoc = null,
+function measureAutoCutoutInSmartObject(sourceID, id) {
+    var smartID = null,
         oldDialogs = app.displayDialogs,
         stage = 'select source layer';
     try {
         app.displayDialogs = DialogModes.NO;
-        // The caller has already activated the document and selected this layer.
+        // The source is still active; the caller has selected this layer.
         protectTemporarySmartObjectName(id, runCtx.layerMeta[String(id)].name);
         stage = 'convert source layer to Smart Object';
         convertActiveLayerToSmartObject();
 
         stage = 'open Smart Object contents';
-        openActiveSmartObjectContents();
-        smartDoc = app.activeDocument;
-        if (!smartDoc || smartDoc == sourceDoc) throw new Error('Smart Object contents did not open.');
+        smartID = openActiveSmartObjectContents(sourceID);
 
         // Match the Python preparation path: analyze the visible composite of the
         // selected layer in its own local coordinate system.
         stage = 'flatten Smart Object contents';
         if (Number(doc.getProperty('numberOfLayers')) > 1) doc.flatten();
 
-        var localInfo = doc.getDocumentInfo(),
-            localW = localInfo ? Number(localInfo.width) : 0,
-            localH = localInfo ? Number(localInfo.height) : 0;
+        var dimensions = doc.getDocumentDimensions(),
+            localW = dimensions.width, localH = dimensions.height;
         if (!(localW > 0) || !(localH > 0)) throw new Error('Smart Object has invalid dimensions.');
 
         stage = 'Select Subject';
         lr.autoCutout();
-        var b = null;
-        if (doc.hasProperty('selection')) {
-            b = doc.descToObject(doc.getProperty('selection'));
+        var b = null, selection = doc.getProperty('selection', true),
+            selectionKey = stringIDToTypeID('selection');
+        if (selection.hasKey(selectionKey)) {
+            b = doc.descToObject(selection.getObjectValue(selectionKey));
             lr.deselect();
             if (!b || !(Number(b.right) > Number(b.left)) || !(Number(b.bottom) > Number(b.top))) b = null;
         }
@@ -615,20 +629,13 @@ function measureAutoCutoutInSmartObject(sourceDoc, id) {
 
         stage = 'close Smart Object contents';
         doc.close(false);
-        smartDoc = null;
+        smartID = null;
         return out;
     } catch (e) {
-        try {
-            if (smartDoc) {
-                app.activeDocument = smartDoc;
-                doc.close(false);
-                smartDoc = null;
-            }
-        } catch (ignore0) { }
+        closePreviewAfterError(smartID);
         if (e.number == 8007) throw e;
         throw new Error('autoCutout failed for layer ' + id + ' [' + stage + ']: ' + e.message);
     } finally {
-        try { app.activeDocument = sourceDoc; } catch (ignore2) { }
         app.displayDialogs = oldDialogs;
     }
 }
@@ -687,15 +694,9 @@ function collectSubjectChunk(i) {
     app.changeProgressText(text);
     $.sleep(0);
     // Read live bounds only after preview history has been restored.
-    var descriptor = lr.getDescriptor(id), layerBounds;
-    if (!descriptor.getBoolean(stringIDToTypeID('visible'))) {
-        lr.setLayerVisiblity(id, true);
-        // Visibility changes can affect group bounds: read them after the change.
-        layerBounds = doc.descToObject(lr.getProperty('boundsNoEffects', false, id));
-    } else {
-        layerBounds = doc.descToObject(descriptor.getObjectValue(stringIDToTypeID('boundsNoEffects')));
-    }
-    descriptor = null;
+    if (!lr.getProperty('visible', false, id)) lr.setLayerVisiblity(id, true);
+    // Visibility changes can affect group bounds: always read after showing.
+    var layerBounds = doc.descToObject(lr.getProperty('boundsNoEffects', false, id));
 
     var subject = null;
     if (cfg.engine == 'python') {
@@ -724,7 +725,7 @@ function collectSubjectChunk(i) {
         if (!subject) throw new Error(L(str.errLayerBounds) + ': ' + layerName);
     }
 
-    subject.color = meta ? meta.color : lr.getProperty('color', false, id)[1];
+    subject.color = meta.color; // Color matching is skipped for clipping bases / common frame.
     subject.id = id;
     runCtx.subjects.push(subject);
 }
@@ -808,55 +809,66 @@ function subjectFromLayerBounds(id, layerBounds) {
     return subject;
 }
 
-// Short-lived snapshot: never reused after layer transforms/reordering.
+// Short-lived cache for planning only; no descriptors or live geometry.
 function LayerMetadataCache() {
-    var ids = {}, indices = {}, bases = {}, self = this;
-    function read(id, index) {
-        var r = new ActionReference(), s2t = stringIDToTypeID;
-        if (id != undefined) r.putIdentifier(s2t('layer'), id);
-        else r.putIndex(s2t('layer'), index);
-        var d = executeActionGet(r), section = typeIDToStringID(d.getEnumerationValue(s2t('layerSection')));
-        var info = { section: section };
-        // End markers are not real layers and must not enter the ID cache.
-        if (section != 'layerSectionEnd') {
-            info.id = d.getInteger(s2t('layerID'));
-            info.name = d.getString(s2t('name'));
-            info.color = typeIDToStringID(d.getEnumerationValue(s2t('color')));
-            info.clipped = d.getBoolean(s2t('group'));
-            info.visible = d.getBoolean(s2t('visible'));
-            info.smartObject = d.hasKey(s2t('smartObject'));
-            info.kind=d.getInteger(s2t('layerKind'));
-            info.bounds=d.hasKey(s2t('boundsNoEffects'))?doc.descToObject(d.getObjectValue(s2t('boundsNoEffects'))):null;
-            info.index = d.getInteger(s2t('itemIndex')) - backgroundOffset;
-            ids[String(info.id)] = info;
+    var ids = {}, indices = {}, bases = {}, self = this,
+        backgroundOffset = doc.getProperty('hasBackgroundLayer') ? 1 : 0,
+        minimumIndex = backgroundOffset ? 0 : 1;
+    this.backgroundOffset = backgroundOffset;
+    this.byId = function (id) {
+        var key = String(id);
+        return ids[key] || (ids[key] = { id: id });
+    };
+    this.byIndex = function (index) {
+        var key = String(index);
+        return indices[key] || (indices[key] = { index: index });
+    };
+    this.get = function (info, property) {
+        if (!info.hasOwnProperty(property)) {
+            var byIndex = info.id == undefined;
+            info[property] = lr.getProperty(property, false, byIndex ? info.index : info.id, byIndex);
+        }
+        return info[property];
+    };
+    this.id = function (info) {
+        if (info.id == undefined) {
+            info.id = self.get(info, 'layerID');
+            var key = String(info.id), old = ids[key];
+            if (old && old != info) {
+                for (var p in old) if (old.hasOwnProperty(p) && !info.hasOwnProperty(p)) info[p] = old[p];
+            }
+            ids[key] = info;
+        }
+        return info.id;
+    };
+    this.index = function (info) {
+        if (info.index == undefined) {
+            info.index = self.get(info, 'itemIndex') - backgroundOffset;
             indices[String(info.index)] = info;
         }
-        if (index != undefined) indices[String(index)] = info;
-        return info;
-    }
-    this.byId = function (id) { return ids[String(id)] || read(id); };
-    this.byIndex = function (index) { return indices[String(index)] || read(undefined, index); };
+        return info.index;
+    };
     this.clippingBase = function (id) {
         var path = [], current = self.byId(id), base = null;
-        while (current && current.clipped) {
-            if (bases[String(current.id)] != undefined) { base = bases[String(current.id)]; break; }
-            path.push(current.id);
-            var index = current.index - 1;
-            if (index < minimumIndex) break;
-            current = self.byIndex(index);
+        while (current && self.get(current, 'group')) {
+            var currentId = self.id(current);
+            if (bases.hasOwnProperty(String(currentId))) { base = bases[String(currentId)]; break; }
+            path.push(currentId);
+            var index = self.index(current) - 1;
+            current = null;
             // Closing group markers have no selectable layer ID.
-            while (current.section == 'layerSectionEnd' && --index >= minimumIndex) {
-                current = self.byIndex(index);
+            while (index >= minimumIndex) {
+                var candidate = self.byIndex(index--);
+                if (self.get(candidate, 'layerSection')[1] != 'layerSectionEnd') {
+                    current = candidate;
+                    break;
+                }
             }
-            if (current.section == 'layerSectionEnd') { current = null; break; }
         }
-        if (current && !current.clipped && current.id != undefined) base = current.id;
+        if (current && !self.get(current, 'group')) base = self.id(current);
         for (var i = 0; i < path.length; i++) bases[String(path[i])] = base;
         return base;
     };
-    var backgroundOffset = doc.getProperty('hasBackgroundLayer') ? 1 : 0,
-        minimumIndex = backgroundOffset ? 0 : 1;
-    this.backgroundOffset = backgroundOffset;
 }
 
 function getBottomMostSelectedLayerId(ids, metadata) {
@@ -865,7 +877,7 @@ function getBottomMostSelectedLayerId(ids, metadata) {
     // itemIndex is the bottom-most selected layer.
     var bestId = null, bestIndex = Infinity;
     for (var i = 0; i < ids.length; i++) {
-        var idx = metadata.byId(ids[i]).index;
+        var idx = metadata.index(metadata.byId(ids[i]));
         if (idx < bestIndex) {
             bestIndex = idx;
             bestId = ids[i];
@@ -908,15 +920,17 @@ function readFramesStage() {
 
 function readFrameChunk(i) {
     var id = runCtx.frames[i],
-        descriptor = lr.getDescriptor(id),
-        frameName = descriptor.getString(stringIDToTypeID('name')),
+        frameName = lr.getProperty('name', false, id),
         text = L(str.readFrames) + ': ' + (i + 1) + '/' + runCtx.frames.length + ' — ' + frameName;
 
     app.changeProgressText(text);
     $.sleep(0);
-    var maskKey = stringIDToTypeID('hasVectorMask'),
-        emptyKey = stringIDToTypeID('vectorMaskEmpty'),
-        useVectorMask = descriptor.getBoolean(maskKey) && descriptor.hasKey(emptyKey) && !descriptor.getBoolean(emptyKey);
+    var useVectorMask = false;
+    if (lr.getProperty('hasVectorMask', false, id)) {
+        var emptyKey = stringIDToTypeID('vectorMaskEmpty'),
+            mask = lr.getProperty('vectorMaskEmpty', true, id);
+        useVectorMask = mask.hasKey(emptyKey) && !mask.getBoolean(emptyKey);
+    }
     doc.makeSelection(id, useVectorMask);
     doc.setQuickMask(true);
     doc.levels([128, 1, 240]);
@@ -934,7 +948,7 @@ function readFrameChunk(i) {
         frame.ratio = width / height;
         frame.area = width * height;
     }
-    frame.color = typeIDToStringID(descriptor.getEnumerationValue(stringIDToTypeID('color')));
+    frame.color = runCtx.frameColors[String(id)]; // Already read during frame planning.
     frame.id = id;
     runCtx.frames[i] = frame;
     runCtx.framesById[String(frame.id)] = frame;
@@ -1132,10 +1146,8 @@ function moveAndAlignSubject(subject, frame) {
     }
 }
 
-function undoPreviewHistory(sourceDoc) {
-    app.activeDocument = sourceDoc;
+function undoPreviewHistory() {
     executeAction(charIDToTypeID('undo'), undefined, DialogModes.NO);
-    app.activeDocument = sourceDoc;
 }
 
 function layerBoundsMatchCost(subject, frame) {
@@ -1712,8 +1724,8 @@ function finishSubjectGeometry(subject, layerBounds) {
     }
 }
 
-function exportLayerPreview(sourceDoc,id,index,tempFiles) {
-    var smartDoc=null, stage='prepare source layer',meta=runCtx.layerMeta[String(id)],
+function exportLayerPreview(sourceID,id,index,tempFiles) {
+    var smartID=null, stage='prepare source layer',meta=runCtx.layerMeta[String(id)],
         original=meta.bounds, legacyJPEG=typeof USE_LEGACY_JPEG!='undefined' && USE_LEGACY_JPEG===true;
     try {
         // Groups and other non-pixel layers are baked without opening contents.
@@ -1744,19 +1756,13 @@ function exportLayerPreview(sourceDoc,id,index,tempFiles) {
         tempFiles.push(file);
         if(legacyJPEG) {
             stage='open prepared Smart Object';
-            try {
-                openActiveSmartObjectContents();
-                var current=app.activeDocument;
-                if(!current || current==sourceDoc) throw new Error('Prepared Smart Object did not open');
-                smartDoc=current;
-                stage='save JPEG copy';
-                if(doc.getProperty('depth')!=8) doc.convertTo8Bit();
-                doc.saveJpegCopy(file,6);
-            } finally {
-                if(!smartDoc && app.activeDocument!=sourceDoc) smartDoc=app.activeDocument;
-                if(smartDoc) try {app.activeDocument=smartDoc;doc.close(false);}
-                finally {app.activeDocument=sourceDoc;}
-            }
+            smartID=openActiveSmartObjectContents(sourceID);
+            stage='save JPEG copy';
+            if(doc.getProperty('depth')!=8) doc.convertTo8Bit();
+            doc.saveJpegCopy(file,6);
+            stage='close prepared Smart Object';
+            doc.close(false);
+            smartID=null;
         } else {
             stage='export PSB';
             lr.exportSmartObject(file);
@@ -1764,9 +1770,10 @@ function exportLayerPreview(sourceDoc,id,index,tempFiles) {
         if(!file.exists || !file.length) throw new Error('Preview file was not created');
         return {id:id,path:file.fsName,mapping:mapping};
     } catch(e) {
+        closePreviewAfterError(smartID);
         if(e.number==8007) throw e;
         throw new Error('Cannot prepare layer '+id+' ['+stage+']: '+e.message);
-    } finally {app.activeDocument=sourceDoc;}
+    }
 }
 
 // The JPEG path is already technical. Photoshop also derives the temporary
@@ -1789,8 +1796,27 @@ function convertActiveLayerToSmartObject() {
     executeAction(stringIDToTypeID('newPlacedLayer'), undefined, DialogModes.NO);
 }
 
-function openActiveSmartObjectContents() {
+function openActiveSmartObjectContents(sourceID) {
     executeAction(stringIDToTypeID('placedLayerEditContents'), undefined, DialogModes.NO);
+    var id = doc.getProperty('documentID');
+    if (!(id > 0) || id == sourceID) throw new Error('Smart Object contents did not open.');
+    return id;
+}
+
+// Only used for error recovery. Normal Smart Object close returns to its parent.
+function activateDocumentIfNeeded(id) {
+    var currentID;
+    try { currentID = doc.getProperty('documentID'); } catch (e) { }
+    if (currentID != id) doc.selectDocument(id);
+}
+
+function closePreviewAfterError(id) {
+    if (id == null) return;
+    // Never close an unidentified document or the source when opening failed.
+    try {
+        activateDocumentIfNeeded(id);
+        doc.close(false);
+    } catch (e) { }
 }
 
 
@@ -1844,7 +1870,7 @@ function alignLayerBounds(subject, frame) {
         dX = Number(frame.center.x) - layer.center.x,
         dY = Number(frame.center.y) - layer.center.y;
 
-    lr.transform(dX, dY, scale, layer.center.x, layer.center.y);
+    lr.transform(dX, dY, scale, layer.center.x, layer.center.y, 0, subject.id);
 }
 
 function getObjectPlacementSolution(subject, frame) {
@@ -2287,20 +2313,25 @@ function safeLayerBounds(b, angle, safe) {
 
 // Session-only metadata prevents reapplying a cached angle to the same layer.
 // An undo to the original aspect ratio restores the original cache key.
-function readSafeArea(key,b) {
+function readSafeArea(key, meta, id) {
+    var ratio, width, height;
     try {
-        var d=app.getCustomOptions(key), ratio=d.getDouble(stringIDToTypeID('ratio'));
-        if (Math.abs(b.width-ratio*b.height) <= 2*(1+ratio))
-            return [d.getDouble(stringIDToTypeID('width')),d.getDouble(stringIDToTypeID('height'))];
-    } catch(e) { if(e.number==8007) throw e; }
-    return null;
+        var d=app.getCustomOptions(key);
+        ratio=d.getDouble(stringIDToTypeID('ratio'));
+        width=d.getDouble(stringIDToTypeID('width'));
+        height=d.getDouble(stringIDToTypeID('height'));
+    } catch(e) { if(e.number==8007) throw e; return null; }
+    // No saved correction means no bounds query for a cached preview.
+    if (!meta.bounds) meta.bounds = doc.descToObject(lr.getProperty('boundsNoEffects', false, id));
+    var b=meta.bounds;
+    return Math.abs(b.width-ratio*b.height) <= 2*(1+ratio) ? [width,height] : null;
 }
 
 function applyLevelPlacement(subject, solution) {
     var b=subject.layer, scale=Number(solution.scale),
         cx=b.left+b.width/2, cy=b.top+b.height/2,
         x=Number(solution.tx)+scale*b.width/2, y=Number(solution.ty)+scale*b.height/2;
-    lr.transform(x-cx,y-cy,scale*100,cx,cy,subject.rotation);
+    lr.transform(x-cx,y-cy,scale*100,cx,cy,subject.rotation,subject.id);
     var actual=doc.descToObject(lr.getProperty('boundsNoEffects',false,subject.id)),
         d=new ActionDescriptor();
     d.putDouble(stringIDToTypeID('ratio'),actual.width/actual.height);
@@ -2321,7 +2352,7 @@ function alignLayer(subject, frame) {
         var anchor = subject.portrait.eye, layer = subject.layer,
             targetX = Number(portrait.tx) + Number(portrait.scale) * (anchor[0] - Number(layer.left)),
             targetY = Number(portrait.ty) + Number(portrait.scale) * (anchor[1] - Number(layer.top));
-        lr.transform(targetX - anchor[0], targetY - anchor[1], Number(portrait.scale) * 100, anchor[0], anchor[1]);
+        lr.transform(targetX - anchor[0], targetY - anchor[1], Number(portrait.scale) * 100, anchor[0], anchor[1], 0, subject.id);
         return;
     }
     var solution = getObjectPlacementSolution(subject, frame);
@@ -2361,30 +2392,20 @@ function alignLayer(subject, frame) {
     var dX = targetX - anchorX,
         dY = targetY - anchorY;
 
-    lr.transform(dX, dY, scale * 100, anchorX, anchorY);
+    lr.transform(dX, dY, scale * 100, anchorX, anchorY, 0, subject.id);
 }
 function AM(target, order) {
     var s2t = stringIDToTypeID,
         t2s = typeIDToStringID;
     target = s2t(target)
-    this.getDescriptor = function (id) {
-        var reference = new ActionReference();
-        reference.putIdentifier(target, id);
-        return executeActionGet(reference);
-    };
     this.getProperty = function (property, descMode, id, idxMode) {
         property = s2t(property);
-        (r = new ActionReference()).putProperty(s2t('property'), property);
-        id != undefined ? (idxMode ? r.putIndex(target, id) : r.putIdentifier(target, id)) :
-            r.putEnumerated(target, s2t('ordinal'), order ? s2t(order) : s2t('targetEnum'));
-        return descMode ? executeActionGet(r) : getDescValue(executeActionGet(r), property)
-    }
-    this.hasProperty = function (property, id, idxMode) {
-        property = s2t(property);
-        (r = new ActionReference()).putProperty(s2t('property'), property);
-        id ? (idxMode ? r.putIndex(target, id) : r.putIdentifier(target, id))
-            : r.putEnumerated(target, s2t('ordinal'), order ? s2t(order) : s2t('targetEnum'));
-        return executeActionGet(r).hasKey(property)
+        var ref = new ActionReference();
+        ref.putProperty(s2t('property'), property);
+        id != undefined ? (idxMode ? ref.putIndex(target, id) : ref.putIdentifier(target, id)) :
+            ref.putEnumerated(target, s2t('ordinal'), order ? s2t(order) : s2t('targetEnum'));
+        var desc = executeActionGet(ref);
+        return descMode ? desc : getDescValue(desc, property);
     }
     this.descToObject = function (d) {
         var o = {}
@@ -2393,6 +2414,12 @@ function AM(target, order) {
             o[t2s(k)] = getDescValue(d, k)
         }
         return o
+    }
+    this.selectDocument = function (id) {
+        var r = new ActionReference(), d = new ActionDescriptor();
+        r.putIdentifier(s2t('document'), id);
+        d.putReference(s2t('null'), r);
+        executeAction(s2t('select'), d, DialogModes.NO);
     }
     this.selectLayer = function (id, add) {
         add = (add == undefined) ? add = false : add;
@@ -2480,7 +2507,7 @@ function AM(target, order) {
         (d = new ActionDescriptor()).putReference(s2t('null'), r);
         executeAction(s2t('groupEvent'), d, DialogModes.NO);
     }
-    this.transform = function (dX, dY, scale, x, y, angle) {
+    this.transform = function (dX, dY, scale, x, y, angle, id) {
         (r = new ActionReference()).putEnumerated(s2t('layer'), s2t('ordinal'), s2t('targetEnum'));
         (d = new ActionDescriptor()).putReference(s2t('null'), r);
         d.putEnumerated(s2t('freeTransformCenterState'), s2t('quadCenterState'), s2t('QCSIndependent'));
@@ -2501,19 +2528,10 @@ function AM(target, order) {
             executeAction(s2t('transform'), d, DialogModes.NO);
         } catch (transformError) {
             if (transformError.number == 8007) throw transformError;
-            var info = [];
-            try { info.push('layerID=' + lr.getProperty('layerID')); } catch (e0) { }
-            try { info.push('name=' + lr.getProperty('name')); } catch (e1) { }
-            try { info.push('group=' + lr.getProperty('group')); } catch (e2) { }
-            try { info.push('visible=' + lr.getProperty('visible')); } catch (e21) { }
-            try {
-                var tb = doc.descToObject(lr.getProperty('boundsNoEffects'));
-                info.push('bounds=[' + tb.left + ',' + tb.top + ',' + tb.right + ',' + tb.bottom + ']');
-            } catch (e3) { }
-            info.push('offset=(' + dX + ',' + dY + ')');
-            info.push('scale=' + scale);
-            info.push('center=(' + x + ',' + y + ')');
-            throw new Error(transformError.message + '\nTransform context: ' + info.join('; '));
+            var meta = runCtx && runCtx.layerMeta[String(id)];
+            throw new Error(transformError.message + '\nTransform context: layerID=' + id +
+                (meta ? '; name=' + meta.name : '') + '; offset=(' + dX + ',' + dY +
+                '); scale=' + scale + '; center=(' + x + ',' + y + '); angle=' + (angle || 0));
         }
     }
     this.makeSelection = function (id, mask) {
@@ -2578,34 +2596,19 @@ function AM(target, order) {
         (d = new ActionDescriptor()).putReference(s2t('target'), r);
         executeAction(s2t('rasterizeLayer'), d, DialogModes.NO);
     }
-    this.getDocumentInfo = function () {
-        // A single document descriptor is faster than several DOM property
-        // accesses. Photoshop reports document width/height in points here, so
-        // convert them to pixels using the current resolution.
-        (r = new ActionReference()).putEnumerated(s2t('document'), s2t('ordinal'), s2t('targetEnum'));
-        var dd = executeActionGet(r),
-            kw = s2t('width'),
-            kh = s2t('height'),
-            kr = s2t('resolution'),
-            km = s2t('mode'),
-            kd = s2t('depth'),
-            resolution = dd.hasKey(kr) ? Number(dd.getUnitDoubleValue(kr)) : 0,
-            width = dd.hasKey(kw) ? Number(dd.getUnitDoubleValue(kw)) : 0,
-            height = dd.hasKey(kh) ? Number(dd.getUnitDoubleValue(kh)) : 0,
-            mode = '',
-            depth = 0;
-        if (resolution > 0) {
-            width = width * resolution / 72;
-            height = height * resolution / 72;
+    this.getDocumentDimensions = function () {
+        var kw = s2t('width'), kh = s2t('height'), px = s2t('pixelsUnit'),
+            w = this.getProperty('width', true), h = this.getProperty('height', true),
+            width = w.getUnitDoubleValue(kw), height = h.getUnitDoubleValue(kh),
+            widthInPixels = w.getUnitDoubleType(kw) == px, heightInPixels = h.getUnitDoubleType(kh) == px;
+        if (!widthInPixels || !heightInPixels) {
+            var resolution = this.getProperty('resolution');
+            if (!(resolution > 0)) throw new Error('Invalid document resolution');
+            if (!widthInPixels) width *= resolution / 72;
+            if (!heightInPixels) height *= resolution / 72;
         }
-        if (dd.hasKey(km)) {
-            try { mode = t2s(dd.getEnumerationValue(km)); } catch (e0) { }
-        }
-        if (dd.hasKey(kd)) {
-            try { depth = Number(dd.getInteger(kd)); } catch (e1) { }
-        }
-        return { width: width, height: height, resolution: resolution, mode: mode, depth: depth };
-    }
+        return { width: width, height: height };
+    };
     this.flatten = function () {
         executeAction(s2t('flattenImage'), undefined, DialogModes.NO);
     }

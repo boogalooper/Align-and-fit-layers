@@ -14,11 +14,11 @@ _unavailable = False
 _lock = Lock()
 
 
-def make_session(path=MODEL_PATH):
+def make_session(path=MODEL_PATH, threads=2):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
+    opts.intra_op_num_threads = threads
     opts.inter_op_num_threads = 1
     opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
     return ort.InferenceSession(str(path), opts, providers=['CPUExecutionProvider'])
@@ -33,7 +33,7 @@ def model_input(rgb):
     return np.ascontiguousarray(image.transpose(2,0,1)[None], dtype=np.float32)/255
 
 
-def estimate_scene(rgb, box, stopped=lambda: False):
+def estimate_scene(rgb, box, stopped=lambda: False, threads=2):
     global _session, _unavailable
     if _unavailable or stopped():
         return None
@@ -44,12 +44,19 @@ def estimate_scene(rgb, box, stopped=lambda: False):
                 return None
             if _session is None:
                 try:
-                    _session = make_session()
+                    _session = make_session(threads=threads)
                 except Exception:
                     _unavailable = True
                     logging.exception('GeoCalib недоступен. Поворот пропущен.')
                     return None
-            up, confidence = _session.run(None, {'image': image})
+            session = _session
+        # CPU InferenceSession.run is thread-safe; only initialization needs
+        # the lock. Each call owns its input and returned arrays.
+        if stopped():
+            return None
+        up, confidence = session.run(None, {'image': image})
+        if stopped():
+            return None
         h, w = rgb.shape[:2]
         l, t, r, b = box
         fh, fw = image.shape[2:]
