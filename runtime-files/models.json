@@ -1,0 +1,32 @@
+[
+  {
+    "name": "human.onnx",
+    "sha256": "552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24",
+    "urls": [
+      "https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx",
+      "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx"
+    ]
+  },
+  {
+    "name": "face.onnx",
+    "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    "urls": [
+      "https://github.com/opencv/opencv_zoo/raw/refs/heads/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+      "https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+    ]
+  },
+  {
+    "name": "face_landmarker.task",
+    "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+    "urls": [
+      "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+    ]
+  },
+  {
+    "name": "geocalib-up.onnx",
+    "sha256": "1a1134acf3d20cf768a9a8d233c2fe676a79f9f32d8153ecc17ee354864b893c",
+    "urls": [
+      "https://github.com/boogalooper/Crop-AI-Bridge/releases/download/geocalib-onnx-v1/geocalib-up.onnx"
+    ]
+  }
+]

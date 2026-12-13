@@ -19,7 +19,7 @@
 
 // true: JPEG via opened prepared Smart Object; false/absent: direct PSB.
 const USE_LEGACY_JPEG = false;
-var SCRIPT_VERSION = '0.7.24',
+var SCRIPT_VERSION = '0.7.26',
     SCRIPT_NAME = 'Align and fit layers',
     UUID = '5a2946a7-c3d1-430b-8527-c854f5bb7241',
     API_HOST = '127.0.0.1',
