@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=16"
-set "SCRIPT_VERSION=0.7.23"
+set "INSTALLER_VERSION=17"
+set "SCRIPT_VERSION=0.7.24"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AlignFitRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"

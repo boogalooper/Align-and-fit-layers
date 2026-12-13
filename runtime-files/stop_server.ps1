@@ -77,24 +77,10 @@ try {
         $line = Send-Command 'installer_shutdown'
         if ([string]::IsNullOrEmpty($line)) {
             # Old servers answer through 6321 and cannot report busy state.
-            # Photoshop being open is not evidence that AlignFit is running.
-            # Require explicit confirmation for the legacy exit when Photoshop
-            # is open; still reject an active callback listener or changed owner.
+            # If 6321 is free and the verified owner on 6320 did not change,
+            # stop the legacy server automatically without prompting.
             if ($process.HasExited) { Wait-Stopped $process; exit 0 }
             Confirm-Owner $owner
-            $confirmed = $false
-            if (Get-Process -Name Photoshop -ErrorAction SilentlyContinue) {
-                Write-Host 'An older AlignFit server is running. Its busy state cannot be checked automatically.'
-                Write-Host 'Finish or cancel any AlignFit operation in Photoshop before continuing.'
-                $answer = Read-Host 'Stop the previous AlignFit server now? [y/N]'
-                if ($answer -notmatch '^\s*[yY]\s*$') { throw 'Update cancelled. The server was not stopped.' }
-                $confirmed = $true
-            }
-            if ($process.HasExited) { Wait-Stopped $process; exit 0 }
-            Confirm-Owner $owner
-            if (-not $confirmed -and (Get-Process -Name Photoshop -ErrorAction SilentlyContinue)) {
-                throw 'Photoshop was started during the check. Run the installer again.'
-            }
             Write-Host 'Stopping previous server (legacy protocol)...'
             Send-Command 'exit'
         } else {
